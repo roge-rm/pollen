@@ -19,3 +19,7 @@ It has a small OLED screen, a rotary encoder and a few buttons, and runs the IrD
 ## Status
 
 Not built yet.
+
+## License
+
+GPLv3. See [LICENSE](LICENSE).
