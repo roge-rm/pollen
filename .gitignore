@@ -1,0 +1,29 @@
+# Notes for agents and planning, kept local
+handoff.md
+HANDOFF.md
+PLAN.md
+CLAUDE.md
+AGENTS.md
+.claude/
+notes/
+scratch/
+
+# Test captures and logs
+logs/
+captures/
+*.log
+
+# ESP-IDF build output
+build/
+managed_components/
+sdkconfig.old
+.cache/
+
+# PlatformIO
+.pio/
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
