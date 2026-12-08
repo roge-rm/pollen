@@ -1,16 +1,20 @@
 # Pollen
 
-A USB to IrDA bridge for beaming between real Palm (and other IrDA) devices and machines running in Frond.
+A standalone, battery powered IrDA box for PDAs like the Palm.
 
-It's an ESP32-S3 dev board with a MikroE IrDA 3 Click. The PC sees a plain USB serial port, and whatever speed the PC sets on it is the speed the IR side runs at, 9600 to 115200. The Click's MCP2122 does the IrDA pulse encoding, so the ESP32-S3 passes bytes through and makes the clock that sets the speed.
+- Internet: Pollen joins your Wi-Fi by itself, and the PDA dials up over IR to get online through it.
+- Files: plug Pollen into a computer and it shows up as a USB drive. Files you put in `outbox` can be beamed to the PDA, and whatever the PDA beams lands in `inbox`.
+
+It has a small OLED screen, a rotary encoder and a few buttons, and runs the IrDA stack itself, so the PDA needs nothing extra.
 
 ## Parts
 
 - ESP32-S3 dev board with native USB (built on an N16R8, two USB-C ports)
 - MikroE IrDA 3 Click (MIKROE-2871): Vishay TFDU4101 transceiver and Microchip MCP2122 encoder
+- SSD1306 0.96" OLED (I2C)
+- Clickable rotary encoder and a few push buttons
+- LiPo battery with a charge/boost board and a power switch
 - Female to female jumper wires
-
-Plug the PC into the S3's own USB port, not the one through the CH343 serial chip.
 
 ## Status
 
