@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Runs the IrDA host tests.
+#include "check.h"
+
+int check_failures;
+int check_count;
+
+int main(void)
+{
+    test_sir();
+    test_capture();
+    test_link();
+    printf("%d checks, %d failed\n", check_count, check_failures);
+    return check_failures ? 1 : 0;
+}

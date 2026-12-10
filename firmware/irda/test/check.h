@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Small check macros for the host tests.
+#ifndef CHECK_H
+#define CHECK_H
+#include <stdio.h>
+
+extern int check_failures;
+extern int check_count;
+
+#define CHECK(cond) do { \
+    check_count++; \
+    if (!(cond)) { \
+        check_failures++; \
+        fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
+    } \
+} while (0)
+
+#define CHECK_EQ(a, b) do { \
+    long long va_ = (long long)(a), vb_ = (long long)(b); \
+    check_count++; \
+    if (va_ != vb_) { \
+        check_failures++; \
+        fprintf(stderr, "%s:%d: CHECK_EQ failed: %s = %lld, %s = %lld\n", \
+                __FILE__, __LINE__, #a, va_, #b, vb_); \
+    } \
+} while (0)
+
+void test_sir(void);
+void test_capture(void);
+void test_link(void);
+
+#endif

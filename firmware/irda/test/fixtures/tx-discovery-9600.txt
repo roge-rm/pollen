@@ -1,0 +1,9 @@
+# Palm T|X XID discovery at 9600, one full round (slots 0-5, then 0xff).
+# Decoded SIR frames with their FCS, from p1-tx-discovery-9600.log.
+ff 3f 01 5a 20 28 2f ff ff ff ff 01 00 00 4e 4e
+ff 3f 01 5a 20 28 2f ff ff ff ff 01 01 00 96 57
+ff 3f 01 5a 20 28 2f ff ff ff ff 01 02 00 fe 7d
+ff 3f 01 5a 20 28 2f ff ff ff ff 01 03 00 26 64
+ff 3f 01 5a 20 28 2f ff ff ff ff 01 04 00 2e 29
+ff 3f 01 5a 20 28 2f ff ff ff ff 01 05 00 f6 30
+ff 3f 01 5a 20 28 2f ff ff ff ff 01 ff 00 82 20 00 54 58 00 9f 0e
