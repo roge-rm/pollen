@@ -639,6 +639,9 @@ static void frame_as_secondary(irlap *l, const uint8_t *f, size_t n)
             l->disc_request = dr;
             l->close_reason = why;
             send_u(l, false, U_UA | PF);
+            if (l->ops->reset_indication) {
+                l->ops->reset_indication(l->user);
+            }
             return;
         }
         // XID, TEST, UI and the rest are not used on a link, so they only get

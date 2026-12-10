@@ -2,17 +2,19 @@
 CC ?= gcc
 CFLAGS = -std=gnu99 -O1 -g -Wall -Wextra -Werror -I..
 OUT = build
-SRCS = test_main.c test_sir.c test_capture.c test_link.c ../sir.c ../irlap.c
+LIB = ../sir.c ../irlap.c ../irlmp.c ../ias.c ../tinytp.c
+HDRS = ../sir.h ../irlap.h ../irlmp.h ../ias.h ../tinytp.h
+SRCS = test_main.c test_sir.c test_capture.c test_link.c test_lmp.c $(LIB)
 
 all: run
 
-$(OUT)/irda_tests: $(SRCS) ../sir.h ../irlap.h check.h
+$(OUT)/irda_tests: $(SRCS) $(HDRS) check.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -o $@ $(SRCS)
 
 # The library itself must stay plain C99.
-c99: ../sir.c ../irlap.c ../sir.h ../irlap.h
-	$(CC) -std=c99 -pedantic -Wall -Wextra -Werror -fsyntax-only ../sir.c ../irlap.c
+c99: $(LIB) $(HDRS)
+	$(CC) -std=c99 -pedantic -Wall -Wextra -Werror -fsyntax-only $(LIB)
 
 run: c99 $(OUT)/irda_tests
 	./$(OUT)/irda_tests

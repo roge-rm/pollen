@@ -38,6 +38,7 @@ typedef struct end {
     irlap_device found_dev;
     bool refuse;
     int i_frames;    // I frames this end put on the wire
+    int resets;
 } end;
 
 typedef struct world {
@@ -154,6 +155,11 @@ static void w_data(void *u, const uint8_t *d, size_t n)
     e->rx_msgs++;
 }
 
+static void w_reset(void *u)
+{
+    ((end *)u)->resets++;
+}
+
 static void w_disconnect(void *u, irlap_reason r)
 {
     end *e = u;
@@ -166,6 +172,7 @@ static const irlap_ops ops = {
     .discovery_indication = w_disc_ind, .discovery_confirm = w_disc_conf,
     .connect_indication = w_conn_ind, .connect_confirm = w_conn_conf,
     .data_indication = w_data, .disconnect_indication = w_disconnect,
+    .reset_indication = w_reset,
 };
 
 static void setup_idle(uint8_t s_baud_mask, uint8_t s_disconnect_s, uint16_t p_idle_poll_ms)
@@ -605,6 +612,7 @@ static void test_reset_snrm(void)
     CHECK_EQ(S->l.vs, 0);
     CHECK(irlap_connected(&S->l));
     CHECK_EQ(S->discs, 0);
+    CHECK_EQ(S->resets, 1);
 }
 
 void test_link(void)

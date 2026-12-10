@@ -80,6 +80,9 @@ typedef struct irlap_ops {
     // data is only valid during the call.
     void (*data_indication)(void *user, const uint8_t *data, size_t n);
     void (*disconnect_indication)(void *user, irlap_reason reason);
+    // The primary reset the link with an SNRM: sequence numbers start over
+    // and frames queued for sending are dropped.
+    void (*reset_indication)(void *user);
 } irlap_ops;
 
 typedef struct irlap_config {

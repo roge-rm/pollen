@@ -28,5 +28,6 @@ extern int check_count;
 void test_sir(void);
 void test_capture(void);
 void test_link(void);
+void test_lmp(void);
 
 #endif

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Pollen as an IrLAP secondary: drives the MCP2122's 16XCLK from GPIO 7, runs
-// UART1 to the Click and answers discovery and connects from a PDA. The upper
-// layer only logs what arrives for now; nothing is sent beyond IrLAP itself.
+// UART1 to the Click and answers discovery and connects from a PDA. IrLMP
+// serves IAS on LSAP 0, and Tiny TP on the OBEX and IrCOMM LSAPs accepts
+// connects and logs each SDU.
 #include <stdio.h>
 #include <string.h>
 #include <stdbool.h>
@@ -17,6 +18,9 @@
 #include "esp_timer.h"
 #include "esp_rom_sys.h"
 #include "irlap.h"
+#include "irlmp.h"
+#include "ias.h"
+#include "tinytp.h"
 #include "sir.h"
 
 #define PIN_IR_TX  4   // to the Click's RX (MCP2122 TX input)
@@ -35,7 +39,16 @@
 
 static const char *TAG = "pollen";
 
-static irlap ir;   // about 10.5 KB, owned by the irda task only
+// Owned by the irda task only. About 10.5 KB, 8 KB and 8.5 KB each.
+static irlap ir;
+static irlmp lmp;
+static ias_server ias;
+static tinytp obex_tp, ircomm_tp;
+
+#define LSAP_OBEX   0x02
+#define LSAP_IRCOMM 0x03
+// SDU bytes logged, the rest only counted.
+#define SDU_LOG_MAX 256
 static QueueHandle_t uart_q;
 static QueueHandle_t log_q;
 static uint32_t cur_baud;
@@ -43,7 +56,8 @@ static uint32_t cur_baud;
 // Log records go to a low priority task so printing never holds up a reply.
 enum {
     EV_RX, EV_TX, EV_ECHO, EV_DISCOVERY, EV_CONNECT_IND, EV_CONNECT, EV_DATA,
-    EV_DISCONNECT, EV_BAUD, EV_OVERFLOW, EV_STATS,
+    EV_DISCONNECT, EV_BAUD, EV_OVERFLOW, EV_STATS, EV_IAS, EV_TTP_CONNECT, EV_SDU,
+    EV_TTP_DISCONNECT,
 };
 
 typedef struct {
@@ -53,6 +67,7 @@ typedef struct {
     uint32_t v1, v2, v3, v4;
     uint8_t data[32];
     char nick[IRLAP_MAX_NICKNAME + 1];
+    char text[2 * IAS_MAX_NAME + 4];
 } log_ev;
 
 static void post(const log_ev *e)
@@ -100,7 +115,11 @@ static void log_task(void *arg)
             ESP_LOGI(TAG, "data %u bytes: %s%s", (unsigned)e.v1, line, e.v1 > e.n ? " ..." : "");
             break;
         case EV_DISCONNECT:
-            ESP_LOGI(TAG, "disconnected (%s)", e.v1 < 5 ? reasons[e.v1] : "?");
+            if (e.v1 == 5) {
+                ESP_LOGI(TAG, "link reset by the primary");
+            } else {
+                ESP_LOGI(TAG, "disconnected (%s)", e.v1 < 5 ? reasons[e.v1] : "?");
+            }
             break;
         case EV_BAUD:
             ESP_LOGI(TAG, "baud %lu, 16XCLK %lu Hz (want %lu)", (unsigned long)e.v1,
@@ -113,6 +132,27 @@ static void log_task(void *arg)
             ESP_LOGI(TAG, "SIR frames good %lu, bad FCS %lu, overrun %lu, aborted %lu",
                      (unsigned long)e.v1, (unsigned long)e.v2, (unsigned long)e.v3,
                      (unsigned long)e.v4);
+            break;
+        case EV_IAS:
+            ESP_LOGI(TAG, "IAS query %s: %s", e.text,
+                     e.v1 == IAS_SUCCESS ? "found" : e.v1 == IAS_NO_SUCH_CLASS ? "no such class"
+                     : "no such attribute");
+            break;
+        case EV_TTP_CONNECT:
+            hex(line, e.data, e.n);
+            ESP_LOGI(TAG, "%s: Tiny TP connect, credit %lu, max SDU %lu, user data %s",
+                     e.text, (unsigned long)e.v2, (unsigned long)e.v3, line);
+            break;
+        case EV_SDU:
+            hex(line, e.data, e.n);
+            if (e.v2 == 0) {
+                ESP_LOGI(TAG, "%s: SDU %lu bytes: %s", e.text, (unsigned long)e.v1, line);
+            } else {
+                ESP_LOGI(TAG, "%s:   +%lu: %s", e.text, (unsigned long)e.v2, line);
+            }
+            break;
+        case EV_TTP_DISCONNECT:
+            ESP_LOGI(TAG, "%s: Tiny TP disconnected, reason %02lx", e.text, (unsigned long)e.v1);
             break;
         }
     }
@@ -231,6 +271,7 @@ static void on_connect(void *user, uint32_t peer, uint32_t baud)
 {
     log_ev e = {.kind = EV_CONNECT, .v1 = peer, .v2 = baud};
     post(&e);
+    irlmp_link_up(&lmp);
 }
 
 static void on_data(void *user, const uint8_t *data, size_t n)
@@ -238,12 +279,91 @@ static void on_data(void *user, const uint8_t *data, size_t n)
     log_ev e = {.kind = EV_DATA, .v1 = n, .n = n < sizeof(e.data) ? n : sizeof(e.data)};
     memcpy(e.data, data, e.n);
     post(&e);
+    irlmp_lap_data(&lmp, data, n);
 }
 
 static void on_disconnect(void *user, irlap_reason reason)
 {
     log_ev e = {.kind = EV_DISCONNECT, .v1 = reason};
     post(&e);
+    irlmp_link_down(&lmp);
+}
+
+// The primary reset the link: irlap dropped its queue, so IrLMP starts over.
+static void on_reset(void *user)
+{
+    log_ev e = {.kind = EV_DISCONNECT, .v1 = 5};
+    post(&e);
+    irlmp_link_down(&lmp);
+    irlmp_link_up(&lmp);
+}
+
+// --- IAS and Tiny TP users: log only for now. user is the service name. ---
+
+static void on_ias_query(void *user, const char *cls, const char *name, uint8_t result)
+{
+    log_ev e = {.kind = EV_IAS, .v1 = result};
+    snprintf(e.text, sizeof(e.text), "%s / %s", cls, name);
+    post(&e);
+}
+
+static tinytp *tp_of(const char *name)
+{
+    return strcmp(name, "OBEX") == 0 ? &obex_tp : &ircomm_tp;
+}
+
+static bool tp_connect(void *user, const uint8_t *data, size_t n, uint8_t *reply, size_t *reply_len)
+{
+    const tinytp *t = tp_of(user);
+    log_ev e = {.kind = EV_TTP_CONNECT, .v2 = t->send_credit, .v3 = t->peer_max_sdu,
+                .n = n < sizeof(e.data) ? n : sizeof(e.data)};
+    memcpy(e.data, data, e.n);
+    snprintf(e.text, sizeof(e.text), "%s", (const char *)user);
+    post(&e);
+    *reply_len = 0;
+    return true;
+}
+
+static void tp_data(void *user, const uint8_t *sdu, size_t n)
+{
+    // The first SDU_LOG_MAX bytes, a log line per 32.
+    size_t shown = n < SDU_LOG_MAX ? n : SDU_LOG_MAX;
+    size_t off = 0;
+    do {
+        log_ev e = {.kind = EV_SDU, .v1 = n, .v2 = off};
+        e.n = shown - off < sizeof(e.data) ? shown - off : sizeof(e.data);
+        memcpy(e.data, sdu + off, e.n);
+        snprintf(e.text, sizeof(e.text), "%s", (const char *)user);
+        post(&e);
+        off += e.n;
+    } while (off < shown);
+}
+
+static void tp_disconnect(void *user, uint8_t reason)
+{
+    log_ev e = {.kind = EV_TTP_DISCONNECT, .v1 = reason};
+    snprintf(e.text, sizeof(e.text), "%s", (const char *)user);
+    post(&e);
+}
+
+static const tinytp_ops tp_ops = {
+    .connect_indication = tp_connect,
+    .data_indication = tp_data,
+    .disconnect_indication = tp_disconnect,
+};
+
+static void start_services(void)
+{
+    static const uint8_t lmp_support[3] = {0x01, 0x00, 0x00};   // IrLMP 1.1, no options
+    irlmp_init(&lmp, &ir);
+    ias_server_init(&ias, &lmp);
+    ias.on_query = on_ias_query;
+    ias_add_string(&ias, "Device", "DeviceName", "Pollen");
+    ias_add_octets(&ias, "Device", "IrLMPSupport", lmp_support, sizeof(lmp_support));
+    ias_add_integer(&ias, "OBEX", "IrDA:TinyTP:LsapSel", LSAP_OBEX);
+    ias_add_integer(&ias, "IrDA:IrCOMM", "IrDA:TinyTP:LsapSel", LSAP_IRCOMM);
+    tinytp_init(&obex_tp, &lmp, LSAP_OBEX, &tp_ops, (void *)"OBEX");
+    tinytp_init(&ircomm_tp, &lmp, LSAP_IRCOMM, &tp_ops, (void *)"IrCOMM");
 }
 
 static const irlap_ops ops = {
@@ -256,6 +376,7 @@ static const irlap_ops ops = {
     .connect_confirm = on_connect,
     .data_indication = on_data,
     .disconnect_indication = on_disconnect,
+    .reset_indication = on_reset,
 };
 
 // Device address from the low four bytes of the factory MAC.
@@ -306,6 +427,7 @@ static void irda_task(void *arg)
         .min_turn_us = 1000,
     };
     irlap_init(&ir, &cfg, &ops, NULL);
+    start_services();
 #if LOG_FRAMES
     sir_decoder_init(&rx_log_dec);
     sir_decoder_init(&tx_log_dec);
@@ -342,6 +464,7 @@ static void irda_task(void *arg)
             }
         }
         irlap_poll(&ir);
+        irlmp_poll(&lmp);
 
         // Decoder counts every 10 s when they change.
         int64_t t = esp_timer_get_time();
