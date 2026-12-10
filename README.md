@@ -39,6 +39,14 @@ The IrDA 3 Click comes with a 1.8432 MHz oscillator (Y1) on the MCP2122's 16XCLK
 
 The battery goes through the charge/boost board and power switch into the S3 board's 5 V pin.
 
+## USB drive
+
+Plug the S3's own USB port (the one wired to GPIO 19 and 20, not the CH343 one) into a computer and Pollen shows up as a USB drive. Whatever a PDA beams to Pollen lands in `inbox`. Put files you want to beam to a PDA in `outbox`.
+
+Pollen and the computer take turns with the drive. While Pollen receives or sends a beam, or runs a console command that reads files, the drive goes away from the computer for a moment and comes back a second after, with any new file in `inbox`. If the computer is still copying a file when a beam starts, Pollen waits for it to finish, up to 10 seconds.
+
+If the drive isn't formatted, the computer can format it, or type `format yes` on the console.
+
 ## Building
 
 Needs ESP-IDF 5.5. From `firmware/s3`:

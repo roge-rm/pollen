@@ -33,5 +33,6 @@ void test_obex(void);
 void test_fatname(void);
 void test_obex_client(void);
 void test_beam(void);
+void test_owner(void);
 
 #endif

@@ -5,6 +5,7 @@
 // /data/inbox through the storage task; Tiny TP on the IrCOMM LSAP accepts
 // connects and logs each SDU. A serial console on UART0 lists the files and
 // sends one to a PDA (beam.h), as IrLAP primary for the length of the send.
+// The storage partition is also a USB drive; storage.h says who has it when.
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -478,6 +479,11 @@ static void obex_put_end(void *user, bool ok)
     storage_put_end(ok);
 }
 
+static void obex_put_abandon(void *user)
+{
+    storage_put_abandon();
+}
+
 static int obex_put_ready(void *user)
 {
     return storage_put_ready();
@@ -491,6 +497,7 @@ static const obex_ops obex_srv_ops = {
     .put_data = obex_put_data,
     .put_end = obex_put_end,
     .put_ready = obex_put_ready,
+    .put_abandon = obex_put_abandon,
 };
 
 static bool obex_tp_connect(void *user, const uint8_t *data, size_t n, uint8_t *reply,
@@ -498,6 +505,7 @@ static bool obex_tp_connect(void *user, const uint8_t *data, size_t n, uint8_t *
 {
     tp_connect(user, data, n, reply, reply_len);
     obex_reset(&obex_srv);
+    storage_put_abandon();
     return true;
 }
 
@@ -510,6 +518,7 @@ static void obex_tp_disconnect(void *user, uint8_t reason)
 {
     tp_disconnect(user, reason);
     obex_reset(&obex_srv);
+    storage_put_abandon();
 }
 
 // After each PDU and each poll: sends a Put reply held for storage room.
@@ -529,6 +538,8 @@ static const tinytp_ops obex_tp_ops = {
 
 enum { CMD_SEND, CMD_CANCEL, CMD_FORMAT };
 
+// CMD_SEND and CMD_FORMAT come holding the volume (storage_acquire); the
+// irda task releases it when it's done with the command.
 typedef struct {
     uint8_t kind;
     uint32_t addr;          // 0 for the first device found
@@ -542,6 +553,7 @@ typedef struct {
 // to the IrLAP turnaround. No storage writes run meanwhile, since receiving
 // needs the link we're using.
 static FILE *send_fp;
+static bool send_hold;      // the console's hold on the volume, for the send
 static long send_pos;
 static uint32_t send_size;
 static int64_t send_start_us, send_logged_us;
@@ -613,6 +625,10 @@ static void send_done(void *user, beam_result result, uint8_t code)
         fclose(send_fp);
         send_fp = NULL;
     }
+    if (send_hold) {
+        send_hold = false;
+        storage_release();
+    }
     log_ev e = {.kind = EV_SEND_DONE, .v1 = result, .v2 = code, .v3 = send_size,
                 .v4 = (uint32_t)((esp_timer_get_time() - send_start_us) / 1000)};
     snprintf(e.text, sizeof(e.text), "%s", send_name);
@@ -631,8 +647,10 @@ static void handle_cmd(const send_cmd *c)
     if (c->kind == CMD_FORMAT) {
         // Only with no file open on either side.
         if (beam_busy(&bm) || irlap_connected(&ir)) {
+            storage_release();
             send_error("format: busy, a send or a PDA link is under way", "");
         } else if (!storage_format()) {
+            storage_release();
             send_error("format: couldn't start", "");
         }
         return;
@@ -645,20 +663,26 @@ static void handle_cmd(const send_cmd *c)
         }
         return;
     }
+    // From here on the command's hold is released on every way out; a
+    // started send keeps it until send_done.
     if (beam_busy(&bm)) {
+        storage_release();
         send_error("a send is already under way", "");
         return;
     }
     if (irlap_connected(&ir)) {
+        storage_release();
         send_error("busy, a PDA is connected", "");
         return;
     }
     if (!storage_available()) {
+        storage_release();
         send_error("storage isn't available", "");
         return;
     }
     send_fp = fopen(c->path, "rb");
     if (!send_fp) {
+        storage_release();
         send_error("can't open ", c->path);
         return;
     }
@@ -676,8 +700,11 @@ static void handle_cmd(const send_cmd *c)
     if (!beam_start(&bm, c->addr, name, type_for(name), c->size)) {
         fclose(send_fp);
         send_fp = NULL;
+        storage_release();
         send_error("busy, IrLAP isn't idle", "");
+        return;
     }
+    send_hold = true;
 }
 
 static void start_services(void)
@@ -826,7 +853,24 @@ static void irda_task(void *arg)
 //                       ADDR (8 hex digits) if given
 //   cancel              stop the send under way
 //   format yes          format the storage partition, erasing it
-// Directory listings and stat run here; the irda task does the rest.
+//   usb                 who has the volume, and whether a computer is attached
+// Directory listings and stat run here; the irda task does the rest. Each
+// command that uses /data first takes the volume back from the USB host.
+
+// Up to 10 s for the host to stop writing, and the mount.
+#define TAKE_WAIT_MS 15000
+
+static bool take_volume(const char *cmd)
+{
+    if (!storage_owned()) {
+        printf("%s: waiting for the computer to let go of the drive\n", cmd);
+    }
+    if (!storage_acquire_wait(TAKE_WAIT_MS)) {
+        printf("%s: couldn't get the drive back from the computer\n", cmd);
+        return false;
+    }
+    return true;
+}
 
 static void list_dir(const char *dir)
 {
@@ -907,8 +951,13 @@ static void cmd_send(char *args)
     }
     send_cmd c = {.kind = CMD_SEND, .addr = addr};
     snprintf(c.path, sizeof(c.path), STORAGE_BASE "/%s", path);
+    // Held from the stat until the irda task is done with the send.
+    if (!take_volume("send")) {
+        return;
+    }
     struct stat st;
     if (stat(c.path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        storage_release();
         printf("send: no file %s\n", c.path);
         return;
     }
@@ -927,13 +976,31 @@ static void run_command(char *line)
         *args++ = 0;
     }
     if (strcmp(line, "ls") == 0) {
-        list_dir(STORAGE_INBOX);
-        list_dir(STORAGE_OUTBOX);
+        if (!take_volume("ls")) {
+            return;
+        }
+        if (storage_available()) {
+            list_dir(STORAGE_INBOX);
+            list_dir(STORAGE_OUTBOX);
+        } else {
+            printf("ls: storage isn't available\n");
+        }
+        storage_release();
+    } else if (strcmp(line, "usb") == 0) {
+        storage_state st;
+        storage_status(&st);
+        printf("usb: computer %s, drive %s%s, %d hold(s)\n",
+               st.host ? "attached" : "not attached",
+               st.host_has ? "with the computer" : st.owned ? "with Pollen" : "changing hands",
+               st.owned && !st.available ? " (not mounted)" : "", st.users);
     } else if (strcmp(line, "send") == 0) {
         cmd_send(args);
     } else if (strcmp(line, "format") == 0) {
         if (strcmp(args + strspn(args, " \t"), "yes") != 0) {
             printf("format erases everything in %s; type \"format yes\" to do it\n", STORAGE_BASE);
+            return;
+        }
+        if (!take_volume("format")) {
             return;
         }
         send_cmd c = {.kind = CMD_FORMAT};
@@ -942,7 +1009,7 @@ static void run_command(char *line)
         send_cmd c = {.kind = CMD_CANCEL};
         xQueueSend(cmd_q, &c, portMAX_DELAY);
     } else if (*line) {
-        printf("commands: ls, send PATH [ADDR], cancel, format yes\n");
+        printf("commands: ls, send PATH [ADDR], cancel, format yes, usb\n");
     }
 }
 

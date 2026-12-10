@@ -98,6 +98,8 @@ typedef struct obex_ops {
     // Holding the reply is the flow control: the peer sends nothing more of
     // the Put until it hears back.
     int (*put_ready)(void *user);
+    // A Put still waiting in put_begin was dropped, so put_end won't come.
+    void (*put_abandon)(void *user);
 } obex_ops;
 
 typedef enum obex_put_state {

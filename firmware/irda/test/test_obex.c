@@ -9,6 +9,7 @@
 typedef struct fake {
     uint8_t out[1024];     // reply bytes sent
     size_t out_len;
+    int abandons;
     int begins, ends, oks, connects, discs;
     int refuse;            // put_begin's answer
     int ready;             // put_ready's answer
@@ -77,6 +78,8 @@ static void f_end(void *u, bool ok)
     f.last_ok = ok;
 }
 
+static void f_abandon(void *u) { (void)u; f.abandons++; }
+
 static int f_ready(void *u)
 {
     (void)u;
@@ -86,7 +89,7 @@ static int f_ready(void *u)
 
 static const obex_ops ops = {
     .send = f_send, .connect = f_connect, .disconnect = f_disconnect,
-    .put_begin = f_begin, .put_data = f_data, .put_end = f_end, .put_ready = f_ready,
+    .put_begin = f_begin, .put_data = f_data, .put_end = f_end, .put_ready = f_ready, .put_abandon = f_abandon,
 };
 
 static void reset(void)
@@ -619,6 +622,7 @@ static void test_begin_wait(void)
     CHECK_EQ(f.out_len, 0);
     CHECK_EQ(f.begins, 1);
     CHECK_EQ(f.ends, 1);
+    CHECK_EQ(f.abandons, 1);
 
     // A Put while held is out of turn.
     f.begin_waits = 1;

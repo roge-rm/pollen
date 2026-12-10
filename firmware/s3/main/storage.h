@@ -5,6 +5,14 @@
 // The storage_put_* calls are made from the irda task only. They never touch
 // the flash: they fill buffers in PSRAM and queue them to the storage task,
 // since flash writes stall the cache.
+//
+// The volume is also a USB drive (usbdrive.h), and only one side has it at a
+// time. With a USB host attached it's the host's, unmounted here, whenever
+// nothing on the S3 holds it. Anything that uses files under /data holds it
+// with storage_acquire until it's done, and waits for storage_owned first:
+// taking it back waits until the host has stopped writing for a second (10 s
+// at most). A second after the last release the host gets it back with a
+// media change, so it rereads the FAT.
 #ifndef STORAGE_H
 #define STORAGE_H
 
@@ -16,21 +24,47 @@
 #define STORAGE_INBOX STORAGE_BASE "/inbox"
 #define STORAGE_OUTBOX STORAGE_BASE "/outbox"
 
-// Mounts the partition, makes inbox/ and outbox/ and starts the storage
-// task. False if it won't mount; it isn't formatted then, Puts are refused
-// and storage_format can be asked for.
+// Mounts the partition, makes inbox/ and outbox/ and starts the USB drive
+// and the storage task. False if it won't mount; it isn't formatted then,
+// Puts are refused and storage_format can be asked for, or a computer can
+// format it over USB.
 bool storage_init(void);
-// Mounted and not being formatted.
+// Mounted here and not being formatted.
 bool storage_available(void);
 // Formats the partition from the storage task, erasing everything on it.
-// Call with no Put or send under way. Logs the result; storage_available
-// turns true when it's done. False if it couldn't be queued.
+// Call holding the volume (storage_owned), with no Put or send under way.
+// The storage task releases that hold when it's done; if this returns false
+// (couldn't be queued) the caller does. Logs the result; storage_available
+// turns true when it's done.
 bool storage_format(void);
 
-// The obex_ops Put callbacks, same meanings and return codes.
+// A hold on the volume, counted, from any task. Returns at once; files can
+// be used once storage_owned is true. Each needs a storage_release.
+void storage_acquire(void);
+void storage_release(void);
+// The S3 has the volume: mounted if storage_available.
+bool storage_owned(void);
+// storage_acquire, then waits up to ms for storage_owned. On a timeout the
+// hold is released and it returns false. Not from the irda task.
+bool storage_acquire_wait(uint32_t ms);
+
+typedef struct {
+    bool host;          // a USB host is attached and awake
+    bool host_has;      // the host has the volume
+    bool owned;         // the S3 has it
+    bool available;
+    int users;          // holds
+} storage_state;
+void storage_status(storage_state *st);
+
+// The obex_ops Put callbacks, same meanings and return codes. put_begin
+// takes a hold and answers OBEX_WAIT until the volume is back; the Put
+// keeps the hold until the storage task has closed its file.
 int storage_put_begin(const char *name, const char *type, int64_t length);
 void storage_put_data(const uint8_t *data, size_t n);
 void storage_put_end(bool ok);
 int storage_put_ready(void);
+// After obex_reset: drops the hold of a put_begin still waiting for the volume.
+void storage_put_abandon(void);
 
 #endif

@@ -163,6 +163,9 @@ static void drop_put(obex *o)
             o->ops->put_end(o->user, false);
         }
     }
+    if (o->put == OBEX_PUT_HEADERS && o->ops->put_abandon) {
+        o->ops->put_abandon(o->user);
+    }
     o->put = OBEX_PUT_IDLE;
     o->waiting = false;
     o->held_len = 0;

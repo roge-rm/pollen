@@ -18,8 +18,13 @@
 #include "esp_vfs_fat.h"
 #include "esp_partition.h"
 #include "wear_levelling.h"
+#include "diskio_impl.h"
+#include "diskio_wl.h"
+#include "ff.h"
 #include "obex.h"
 #include "fatname.h"
+#include "owner.h"
+#include "usbdrive.h"
 
 static const char *TAG = "storage";
 
@@ -43,9 +48,19 @@ typedef struct {
 
 // Mounted and not being formatted; Puts and sends are refused otherwise.
 static atomic_bool available;
-static bool mounted_fs;     // the storage task's own view
+// The storage task's own view: FAT mounted on FatFs drive pdrv. The wear
+// levelling handle stays mounted throughout; the USB drive uses it while
+// the FAT isn't mounted here.
+static bool mounted_fs;
+static BYTE pdrv = 0xff;
 static wl_handle_t wl = WL_INVALID_HANDLE;
 static QueueHandle_t free_q, work_q;
+
+// Ownership. users counts storage_acquire holds; s3_has is true while the
+// volume is ours (taken back and mounted, or the mount tried).
+static atomic_int users;
+static atomic_bool s3_has;
+static atomic_uint released_ms, wanted_ms;
 
 // Written by the storage task, read by the irda task: the last Put that
 // failed and why, and the last Put closed or dropped.
@@ -54,12 +69,13 @@ static atomic_int fail_code;
 static atomic_bool done_ok;
 
 // The irda task's side of the Put under way.
+static bool put_hold;       // put_begin acquired the volume and is waiting for it
 static uint32_t cur_id;
 static uint8_t *cur;        // buffer being filled
 static size_t cur_len;
 static bool ending;         // put_end(true) sent its close
 static bool overflow;       // a buffer wasn't free when needed; data lost
-static bool end_lost;       // the close couldn't be queued; the Put fails
+static atomic_bool end_lost;       // the close couldn't be queued; the Put fails
 
 // --- File names ---
 
@@ -100,14 +116,64 @@ static bool unique_path(const char *name, char *path, size_t size)
 
 // --- Mounting ---
 
-static esp_vfs_fat_mount_config_t mount_config(bool format)
+static uint32_t now_ms(void)
 {
-    esp_vfs_fat_mount_config_t cfg = {
-        .format_if_mount_failed = format,
-        .max_files = 4,
-        .allocation_unit_size = 4096,
-    };
-    return cfg;
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+static void drive_name(char drv[3], BYTE d)
+{
+    drv[0] = (char)('0' + d);
+    drv[1] = ':';
+    drv[2] = 0;
+}
+
+// Mounts the FAT on the wear levelling handle at STORAGE_BASE, reading it
+// fresh. False if there's no FAT it can read.
+static bool fat_mount(void)
+{
+    BYTE d;
+    char drv[3];
+    FATFS *fs;
+    if (wl == WL_INVALID_HANDLE || ff_diskio_get_drive(&d) != ESP_OK) {
+        return false;
+    }
+    drive_name(drv, d);
+    if (ff_diskio_register_wl_partition(d, wl) != ESP_OK) {
+        return false;
+    }
+    esp_vfs_fat_conf_t conf = {.base_path = STORAGE_BASE, .fat_drive = drv, .max_files = 4};
+    if (esp_vfs_fat_register_cfg(&conf, &fs) != ESP_OK) {
+        ff_diskio_unregister(d);
+        return false;
+    }
+    FRESULT fr = f_mount(fs, drv, 1);
+    if (fr != FR_OK) {
+        ESP_LOGW(TAG, "no FAT to mount (FatFs %d)", fr);
+        f_mount(NULL, drv, 0);
+        esp_vfs_fat_unregister_path(STORAGE_BASE);
+        ff_diskio_unregister(d);
+        return false;
+    }
+    pdrv = d;
+    mounted_fs = true;
+    return true;
+}
+
+// Every file must be closed: FatFs writes a file's data and the FAT out on
+// close, and unmounting drops whatever is still cached.
+static void fat_unmount(void)
+{
+    if (!mounted_fs) {
+        return;
+    }
+    char drv[3];
+    drive_name(drv, pdrv);
+    f_mount(NULL, drv, 0);
+    esp_vfs_fat_unregister_path(STORAGE_BASE);
+    ff_diskio_unregister(pdrv);
+    pdrv = 0xff;
+    mounted_fs = false;
 }
 
 // After a mount: the folders, no stale temp file, and the free space.
@@ -122,36 +188,187 @@ static void after_mount(void)
              (unsigned long long)free_bytes / 1024, (unsigned long long)total / 1024);
 }
 
-// Formats the partition, mounted or not. If even a formatting mount fails
-// (wear levelling state it can't read), the partition is erased first.
-static bool format(void)
+static const esp_partition_t *partition(void)
 {
-    esp_vfs_fat_mount_config_t cfg = mount_config(true);
-    esp_err_t err = ESP_OK;
-    if (!mounted_fs) {
-        err = esp_vfs_fat_spiflash_mount_rw_wl(STORAGE_BASE, "storage", &cfg, &wl);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "mount for format failed (%s), erasing the partition",
-                     esp_err_to_name(err));
-            const esp_partition_t *part = esp_partition_find_first(
-                ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_FAT, "storage");
-            if (!part || esp_partition_erase_range(part, 0, part->size) != ESP_OK) {
-                return false;
-            }
-            err = esp_vfs_fat_spiflash_mount_rw_wl(STORAGE_BASE, "storage", &cfg, &wl);
-        }
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "can't mount storage: %s", esp_err_to_name(err));
-            return false;
-        }
-        mounted_fs = true;
+    return esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_FAT,
+                                    "storage");
+}
+
+// Erases the partition and starts wear levelling over again.
+static bool wl_fresh(void)
+{
+    const esp_partition_t *part = partition();
+    if (wl != WL_INVALID_HANDLE) {
+        wl_unmount(wl);
+        wl = WL_INVALID_HANDLE;
     }
-    err = esp_vfs_fat_spiflash_format_cfg_rw_wl(STORAGE_BASE, "storage", &cfg);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "format failed: %s", esp_err_to_name(err));
+    if (!part || esp_partition_erase_range(part, 0, part->size) != ESP_OK) {
         return false;
     }
+    return wl_mount(part, &wl) == ESP_OK;
+}
+
+static FRESULT mkfs(void)
+{
+    BYTE d;
+    char drv[3];
+    if (wl == WL_INVALID_HANDLE || ff_diskio_get_drive(&d) != ESP_OK) {
+        return FR_NOT_READY;
+    }
+    drive_name(drv, d);
+    if (ff_diskio_register_wl_partition(d, wl) != ESP_OK) {
+        return FR_NOT_READY;
+    }
+    const size_t work_size = 4096;
+    void *work = malloc(work_size);
+    FRESULT fr = FR_NOT_ENOUGH_CORE;
+    if (work) {
+        MKFS_PARM opt = {
+            .fmt = FM_ANY | FM_SFD,
+            .n_fat = 2,
+            .au_size = 4096,
+        };
+        fr = f_mkfs(drv, &opt, work, work_size);
+        free(work);
+    }
+    ff_diskio_unregister(d);
+    return fr;
+}
+
+// Formats the partition, labelled POLLEN, and mounts it. If wear levelling
+// won't mount or the format fails, the partition is erased first.
+static bool format(void)
+{
+    fat_unmount();
+    if (wl == WL_INVALID_HANDLE) {
+        ESP_LOGW(TAG, "wear levelling won't mount, erasing the partition");
+        if (!wl_fresh()) {
+            ESP_LOGE(TAG, "can't start wear levelling");
+            return false;
+        }
+    }
+    FRESULT fr = mkfs();
+    if (fr != FR_OK) {
+        ESP_LOGW(TAG, "format failed (FatFs %d), erasing the partition", fr);
+        if (!wl_fresh() || (fr = mkfs()) != FR_OK) {
+            ESP_LOGE(TAG, "format failed (FatFs %d)", fr);
+            return false;
+        }
+    }
+    if (!fat_mount()) {
+        return false;
+    }
+    char label[12];
+    snprintf(label, sizeof(label), "%d:POLLEN", pdrv);
+    fr = f_setlabel(label);
+    if (fr != FR_OK) {
+        ESP_LOGW(TAG, "couldn't set the volume label (FatFs %d)", fr);
+    }
     return true;
+}
+
+// --- Ownership: the S3 or the USB host ---
+
+static const char *action_text(owner_action a)
+{
+    switch (a) {
+    case OWNER_TAKE_LATE:
+        return "usb: computer still writing after 10 s, taking the drive anyway";
+    case OWNER_TAKE_GONE:
+        return "usb: computer gone, drive back to Pollen";
+    default:
+        return "usb: drive back to Pollen";
+    }
+}
+
+// From the storage task, with no file of its own open when busy is false.
+static void ownership_step(bool busy)
+{
+    static bool host_seen;
+    bool host = usb_drive_host();
+    if (host != host_seen) {
+        host_seen = host;
+        ESP_LOGI(TAG, "usb: computer %s", host ? "attached" : "gone");
+    }
+    owner_in in = {
+        .host_has = usb_drive_host_has(),
+        .host = host,
+        .suspended = usb_drive_suspended(),
+        .users = atomic_load(&users),
+        .busy = busy || wl == WL_INVALID_HANDLE,
+        .now_ms = now_ms(),
+        .released_ms = atomic_load(&released_ms),
+        .wanted_ms = atomic_load(&wanted_ms),
+        .write_ms = usb_drive_write_ms(),
+    };
+    owner_action a = owner_decide(&in);
+    if (a == OWNER_GIVE) {
+        // Cleared before users is checked again, and storage_acquire counts
+        // before it looks at s3_has, so one of the two always sees the other.
+        atomic_store(&s3_has, false);
+        if (atomic_load(&users) > 0) {
+            atomic_store(&s3_has, true);
+            return;
+        }
+        atomic_store(&available, false);
+        fat_unmount();
+        usb_drive_give(wl);
+        ESP_LOGI(TAG, "usb: drive to the computer");
+    } else if (a != OWNER_STAY) {
+        usb_drive_take();
+        ESP_LOGI(TAG, "%s", action_text(a));
+        // Fresh: the host may have changed anything.
+        if (fat_mount()) {
+            after_mount();
+            atomic_store(&available, true);
+        } else {
+            ESP_LOGE(TAG, "can't mount storage; beams are refused until \"format yes\"");
+        }
+        atomic_store(&s3_has, true);
+    }
+}
+
+void storage_acquire(void)
+{
+    if (atomic_load(&users) == 0) {
+        atomic_store(&wanted_ms, now_ms());
+    }
+    atomic_fetch_add(&users, 1);
+}
+
+void storage_release(void)
+{
+    // The time first, so the hand back never sees users at 0 with an old time.
+    atomic_store(&released_ms, now_ms());
+    atomic_fetch_sub(&users, 1);
+}
+
+bool storage_owned(void)
+{
+    return atomic_load(&s3_has);
+}
+
+bool storage_acquire_wait(uint32_t ms)
+{
+    storage_acquire();
+    int64_t until = esp_timer_get_time() + (int64_t)ms * 1000;
+    while (!storage_owned()) {
+        if (esp_timer_get_time() > until) {
+            storage_release();
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    return true;
+}
+
+void storage_status(storage_state *st)
+{
+    st->host = usb_drive_host();
+    st->host_has = usb_drive_host_has();
+    st->owned = storage_owned();
+    st->available = storage_available();
+    st->users = atomic_load(&users);
 }
 
 // --- The storage task: the only one that writes files ---
@@ -177,7 +394,16 @@ static void storage_task(void *arg)
     int64_t started = 0;
     msg m;
     for (;;) {
-        xQueueReceive(work_q, &m, portMAX_DELAY);
+        if (fp && atomic_load(&end_lost)) {
+            // The close never reached us, so end the file here.
+            fclose(fp);
+            unlink(TEMP_PATH);
+            fp = NULL;
+        }
+        ownership_step(fp != NULL);
+        if (xQueueReceive(work_q, &m, pdMS_TO_TICKS(50)) != pdTRUE) {
+            continue;
+        }
         switch (m.kind) {
         case MSG_OPEN: {
             snprintf(name, sizeof(name), "%s", (const char *)m.buf);
@@ -214,6 +440,12 @@ static void storage_task(void *arg)
                 ESP_LOGE(TAG, "writing %s: %s", TEMP_PATH, strerror(errno));
                 fail(m.id, errno_code());
                 failed = true;
+            }
+            // Sync every 64 KB so a reset mid-Put leaves a temp file that
+            // owns its clusters, and the unlink at mount frees them.
+            if (fp && !failed && (size + m.len) / 65536 != size / 65536) {
+                fflush(fp);
+                fsync(fileno(fp));
             }
             size += m.len;
             xQueueSend(free_q, &m.buf, portMAX_DELAY);
@@ -254,6 +486,7 @@ static void storage_task(void *arg)
                      (unsigned long)size, ok ? path : "deleted", ok ? "ok" : "failed", ms);
             atomic_store(&done_ok, ok);
             atomic_store(&done_id, m.id);
+            storage_release();   // the Put's hold, from storage_put_begin
             break;
         }
         case MSG_FORMAT:
@@ -268,6 +501,7 @@ static void storage_task(void *arg)
             } else {
                 ESP_LOGE(TAG, "storage stays unavailable");
             }
+            storage_release();   // the caller's hold
             break;
         }
     }
@@ -289,10 +523,29 @@ static void give_back(uint8_t *buf)
     }
 }
 
+// Ends put_begin's hold when the Put won't go ahead.
+static int refuse(int code)
+{
+    if (put_hold) {
+        put_hold = false;
+        storage_release();
+    }
+    return code;
+}
+
 int storage_put_begin(const char *name, const char *type, int64_t length)
 {
+    // The hold is taken once, then put_begin is asked again until the
+    // volume is back from the host. It passes to the Put once accepted.
+    if (!put_hold) {
+        put_hold = true;
+        storage_acquire();
+    }
+    if (!storage_owned()) {
+        return OBEX_WAIT;
+    }
     if (!atomic_load(&available)) {
-        return OBEX_RSP_UNAVAILABLE;
+        return refuse(OBEX_RSP_UNAVAILABLE);
     }
     // One for the name, one to fill, one spare. Short only right after an
     // aborted Put the storage task is still writing out; obex asks again.
@@ -302,7 +555,7 @@ int storage_put_begin(const char *name, const char *type, int64_t length)
     cur_id++;
     ending = false;
     overflow = false;
-    end_lost = false;
+    atomic_store(&end_lost, false);
     uint8_t *nb;
     xQueueReceive(free_q, &nb, 0);
     size_t nl = strlen(name), tl = strlen(type);
@@ -310,11 +563,18 @@ int storage_put_begin(const char *name, const char *type, int64_t length)
     memcpy(nb + nl + 1, type, tl + 1);
     if (!post(MSG_OPEN, nb, nl + tl + 2, length)) {
         give_back(nb);
-        return OBEX_RSP_UNAVAILABLE;
+        return refuse(OBEX_RSP_UNAVAILABLE);
     }
+    // The storage task releases it after the Put's close or abort.
+    put_hold = false;
     xQueueReceive(free_q, &cur, 0);
     cur_len = 0;
     return 0;
+}
+
+void storage_put_abandon(void)
+{
+    refuse(0);
 }
 
 void storage_put_data(const uint8_t *data, size_t n)
@@ -360,14 +620,15 @@ void storage_put_end(bool ok)
     // deletes the temp file.
     if (!post(ok ? MSG_CLOSE : MSG_ABORT, NULL, 0, 0)) {
         ESP_LOGE(TAG, "work queue full at the end of a put");
-        end_lost = true;
+        atomic_store(&end_lost, true);
+        storage_release();   // the storage task won't; it keeps the file until the next Put
     }
     ending = true;
 }
 
 int storage_put_ready(void)
 {
-    if (overflow || end_lost) {
+    if (overflow || atomic_load(&end_lost)) {
         return OBEX_RSP_INTERNAL_ERROR;
     }
     if (ending) {
@@ -398,9 +659,13 @@ bool storage_format(void)
     if (!work_q) {
         return false;
     }
-    atomic_store(&available, false);
+    bool was = atomic_exchange(&available, false);
     msg m = {.kind = MSG_FORMAT};
-    return xQueueSend(work_q, &m, 0) == pdTRUE;
+    if (xQueueSend(work_q, &m, 0) != pdTRUE) {
+        atomic_store(&available, was);
+        return false;
+    }
+    return true;
 }
 
 bool storage_init(void)
@@ -418,16 +683,24 @@ bool storage_init(void)
         }
         xQueueSend(free_q, &b, 0);
     }
-    // Never formats by itself: a FAT that won't mount may still hold files.
-    esp_vfs_fat_mount_config_t cfg = mount_config(false);
-    esp_err_t err = esp_vfs_fat_spiflash_mount_rw_wl(STORAGE_BASE, "storage", &cfg, &wl);
-    if (err == ESP_OK) {
-        mounted_fs = true;
+    // Never formats by itself: a FAT that won't mount may still hold files,
+    // and a computer can format it over USB.
+    const esp_partition_t *part = partition();
+    esp_err_t err = part ? wl_mount(part, &wl) : ESP_ERR_NOT_FOUND;
+    if (err != ESP_OK) {
+        wl = WL_INVALID_HANDLE;
+        ESP_LOGE(TAG, "wear levelling won't mount (%s)", esp_err_to_name(err));
+    }
+    if (fat_mount()) {
         after_mount();
         atomic_store(&available, true);
     } else {
-        ESP_LOGE(TAG, "can't mount storage (%s); beams are refused until \"format yes\"",
-                 esp_err_to_name(err));
+        ESP_LOGE(TAG, "can't mount storage; beams are refused until \"format yes\"");
+    }
+    // Ours until the storage task hands it to a host.
+    atomic_store(&s3_has, true);
+    if (!usb_drive_init()) {
+        ESP_LOGE(TAG, "no USB drive");
     }
     // Started either way, so the console can format.
     xTaskCreate(storage_task, "storage", 6144, NULL, 5, NULL);

@@ -1,1 +1,2 @@
-dependencies: {}
+dependencies:
+  espressif/esp_tinyusb: "^2.0.0"
