@@ -33,9 +33,9 @@ The IrDA 3 Click comes with a 1.8432 MHz oscillator (Y1) on the MCP2122's 16XCLK
 | Click | TX (MCP2122 RX out) | GPIO 5 |
 | Click | RST | GPIO 6 |
 | Click | AN (16XCLK after the rework) | GPIO 7 |
-| OLED | SDA / SCL | GPIO 1 / 2 (planned) |
-| Encoder | A / B / switch | GPIO 15 / 16 / 17 (planned) |
-| Buttons | | GPIO 18, 8, 41, 42 (planned) |
+| OLED (SSD1306, I2C 0x3C) | SDA / SCL | GPIO 1 / 2 |
+| Encoder | A / B / switch, common to GND | GPIO 15 / 16 / 17 |
+| Buttons, other side to GND | top left, top right, bottom left, bottom right | GPIO 18, 8, 42, 41 |
 
 The battery goes through the charge/boost board and power switch into the S3 board's 5 V pin.
 

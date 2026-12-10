@@ -46,6 +46,7 @@
 #include "cmdargs.h"
 #include "pppserver.h"
 #include "wifi.h"
+#include "uitest.h"
 
 #define PIN_IR_TX  4   // to the Click's RX (MCP2122 TX input)
 #define PIN_IR_RX  5   // from the Click's TX (MCP2122 RX output)
@@ -1147,9 +1148,11 @@ static void run_command(char *line)
         cmd_tz(args);
     } else if (strcmp(line, "net") == 0) {
         cmd_net();
+    } else if (strcmp(line, "input") == 0) {
+        uitest_print();
     } else if (*line) {
         printf("commands: ls, send PATH [ADDR], cancel, format yes, usb, wifi [SSID PASSWORD | off],"
-               " tz [TZ], net\n");
+               " tz [TZ], net, input\n");
     }
 }
 
@@ -1284,4 +1287,5 @@ void app_main(void)
     // Core 1, away from Wi-Fi and lwIP on core 0, for the IrLAP turnaround.
     xTaskCreatePinnedToCore(irda_task, "irda", 8192, NULL, 10, NULL, 1);
     xTaskCreate(console_task, "console", 6144, NULL, 3, NULL);
+    uitest_start();
 }
