@@ -75,6 +75,9 @@ bool tinytp_connect_request(tinytp *t, uint8_t peer_lsap, const uint8_t *data, s
 // Returns false if not connected, too big or there's no room.
 bool tinytp_send(tinytp *t, const uint8_t *sdu, size_t n);
 size_t tinytp_max_sdu(const tinytp *t);
+// Queues a byte stream cut into SDUs of tinytp_max_sdu(), for users like
+// OBEX that frame their own data. All or nothing: false if it won't all fit.
+bool tinytp_send_stream(tinytp *t, const uint8_t *data, size_t n);
 // Bytes free for tinytp_send, its length bytes included.
 size_t tinytp_tx_free(const tinytp *t);
 // Connected and not closing.

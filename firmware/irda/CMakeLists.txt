@@ -1,2 +1,2 @@
 # ESP-IDF component: the plain C IrDA stack. Host tests live in test/.
-idf_component_register(SRCS "sir.c" "irlap.c" "irlmp.c" "ias.c" "tinytp.c" INCLUDE_DIRS ".")
+idf_component_register(SRCS "sir.c" "irlap.c" "irlmp.c" "ias.c" "tinytp.c" "obex.c" INCLUDE_DIRS ".")

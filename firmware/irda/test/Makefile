@@ -2,9 +2,9 @@
 CC ?= gcc
 CFLAGS = -std=gnu99 -O1 -g -Wall -Wextra -Werror -I..
 OUT = build
-LIB = ../sir.c ../irlap.c ../irlmp.c ../ias.c ../tinytp.c
-HDRS = ../sir.h ../irlap.h ../irlmp.h ../ias.h ../tinytp.h
-SRCS = test_main.c test_sir.c test_capture.c test_link.c test_lmp.c $(LIB)
+LIB = ../sir.c ../irlap.c ../irlmp.c ../ias.c ../tinytp.c ../obex.c
+HDRS = ../sir.h ../irlap.h ../irlmp.h ../ias.h ../tinytp.h ../obex.h
+SRCS = test_main.c test_sir.c test_capture.c test_link.c test_lmp.c test_obex.c $(LIB)
 
 all: run
 

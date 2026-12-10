@@ -2,7 +2,8 @@
 // IrLMP, IAS and Tiny TP over a real IrLAP link on a fake wire. First a raw
 // primary sends a Palm T|X's own PDUs (its IrLMP connect 80 01 01 00 to
 // LSAP 0, IAS queries, Tiny TP) to Pollen's stack and checks the bytes that
-// come back. Then our own primary looks up OBEX by IAS and opens Tiny TP.
+// come back. Then our own primary looks up OBEX by IAS and opens Tiny TP,
+// and puts a file to Pollen's OBEX server.
 #include <stdbool.h>
 #include <string.h>
 #include "check.h"
@@ -10,6 +11,7 @@
 #include "irlmp.h"
 #include "ias.h"
 #include "tinytp.h"
+#include "obex.h"
 
 #define NPKT 16
 #define MAX_PDUS 64
@@ -768,6 +770,208 @@ static void test_bad_confirm(void)
     CHECK(!irlmp_connected(&S->m, 0x03));
 }
 
+// --- OBEX over the loopback: Pollen's OBEX server on LSAP 2 ---
+
+typedef struct obex_side {
+    obex o;
+    tinytp *tp;
+    int begins, ends, oks, ready;
+    char name[OBEX_MAX_NAME];
+    int64_t length;
+    uint8_t data[8192];
+    size_t data_len;
+} obex_side;
+
+static obex_side os;
+
+static bool os_send(void *u, const uint8_t *d, size_t n)
+{
+    obex_side *s = u;
+    return tinytp_send_stream(s->tp, d, n);
+}
+
+static int os_begin(void *u, const char *name, const char *type, int64_t length)
+{
+    (void)type;
+    obex_side *s = u;
+    s->begins++;
+    strcpy(s->name, name);
+    s->length = length;
+    s->data_len = 0;
+    return 0;
+}
+
+static void os_data(void *u, const uint8_t *d, size_t n)
+{
+    obex_side *s = u;
+    if (s->data_len + n <= sizeof(s->data)) {
+        memcpy(s->data + s->data_len, d, n);
+        s->data_len += n;
+    }
+}
+
+static void os_end(void *u, bool ok)
+{
+    obex_side *s = u;
+    s->ends++;
+    s->oks += ok;
+}
+
+static int os_ready(void *u)
+{
+    return ((obex_side *)u)->ready;
+}
+
+static const obex_ops os_obex_ops = {
+    .send = os_send, .put_begin = os_begin, .put_data = os_data, .put_end = os_end,
+    .put_ready = os_ready,
+};
+
+static bool os_connect(void *u, const uint8_t *d, size_t n, uint8_t *reply, size_t *reply_len)
+{
+    (void)d; (void)n; (void)reply;
+    obex_reset(&((obex_side *)u)->o);
+    *reply_len = 0;
+    return true;
+}
+
+static void os_rx(void *u, const uint8_t *d, size_t n)
+{
+    obex_rx(&((obex_side *)u)->o, d, n);
+}
+
+static void os_disc(void *u, uint8_t reason)
+{
+    (void)reason;
+    obex_reset(&((obex_side *)u)->o);
+}
+
+// Runs after each PDU and each poll: a held reply goes once there's room.
+static void os_pump(void *u)
+{
+    obex_resume(&((obex_side *)u)->o);
+}
+
+static const tinytp_ops os_tp_ops = {
+    .connect_indication = os_connect, .data_indication = os_rx,
+    .disconnect_indication = os_disc, .pump = os_pump,
+};
+
+// The primary sends one OBEX packet once its Tiny TP queue is empty.
+static void client_send(const uint8_t *p, size_t n)
+{
+    RUN_UNTIL(tinytp_tx_free(&P->obex) == TINYTP_TX_BUF, 2000);
+    CHECK(tinytp_send_stream(&P->obex, p, n));
+}
+
+static void put_packet(uint8_t *b, size_t *n, uint8_t op, uint8_t hi, const uint8_t *body, size_t len)
+{
+    size_t i = *n ? *n : 3;
+    b[0] = op;
+    b[i] = hi;
+    b[i + 1] = (uint8_t)((len + 3) >> 8);
+    b[i + 2] = (uint8_t)(len + 3);
+    memcpy(b + i + 3, body, len);
+    i += 3 + len;
+    b[1] = (uint8_t)(i >> 8);
+    b[2] = (uint8_t)i;
+    *n = i;
+}
+
+static void test_obex_loopback(void)
+{
+    setup(false, 64);
+    memset(&os, 0, sizeof(os));
+    irlmp_unbind(&S->m, 0x02);
+    os.tp = &S->obex;
+    obex_init(&os.o, &os_obex_ops, &os);
+    CHECK(tinytp_init(&S->obex, &S->m, 0x02, &os_tp_ops, &os));
+    CHECK(tinytp_init(&P->obex, &P->m, 0x11, &ttp_ops, &P->obex_log));
+    connect_link();
+    CHECK(tinytp_connect_request(&P->obex, 0x02, NULL, 0));
+    RUN_UNTIL(P->obex_log.confirms, 1000);
+    CHECK_EQ(P->obex_log.confirms, 1);
+    // Pollen gave no MaxSduSize, so packets go as 61-byte SDUs, no SAR.
+    CHECK_EQ(tinytp_max_sdu(&P->obex), 61);
+
+    static const uint8_t conn[] = {0x80, 0x00, 0x07, 0x10, 0x00, 0x0f, 0xfa};
+    client_send(conn, sizeof(conn));
+    RUN_UNTIL(P->obex_log.rx_len >= 7, 2000);
+    static const uint8_t conn_reply[] = {0xa0, 0x00, 0x07, 0x10, 0x00, 0x10, 0x00};
+    CHECK_EQ(P->obex_log.rx_len, 7);
+    CHECK(memcmp(P->obex_log.rx, conn_reply, 7) == 0);
+    CHECK(os.o.connected);
+
+    static uint8_t file[5000];
+    for (size_t i = 0; i < sizeof(file); i++) {
+        file[i] = (uint8_t)(i * 31 + 7);
+    }
+    static uint8_t b[4096];
+    // First packet: Name "Memo.txt", Length, then 1500 bytes of body.
+    static const uint8_t name[] = {0x01, 0x00, 0x15, 0, 'M', 0, 'e', 0, 'm', 0, 'o', 0, '.',
+                                   0, 't', 0, 'x', 0, 't', 0, 0};
+    memcpy(b + 3, name, sizeof(name));
+    size_t n = 3 + sizeof(name);
+    b[n] = OBEX_HI_LENGTH;
+    b[n + 1] = 0;
+    b[n + 2] = 0;
+    b[n + 3] = sizeof(file) >> 8;
+    b[n + 4] = sizeof(file) & 0xff;
+    n += 5;
+    put_packet(b, &n, OBEX_OP_PUT, OBEX_HI_BODY, file, 1500);
+    client_send(b, n);
+    RUN_UNTIL(P->obex_log.rx_len >= 10, 3000);
+    CHECK_EQ(P->obex_log.rx_len, 10);
+    CHECK_EQ(P->obex_log.rx[7], OBEX_RSP_CONTINUE);
+    CHECK_EQ(os.begins, 1);
+    CHECK(strcmp(os.name, "Memo.txt") == 0);
+    CHECK_EQ(os.length, 5000);
+
+    // Second packet: storage is behind, so the Continue is held.
+    os.ready = OBEX_WAIT;
+    n = 0;
+    put_packet(b, &n, OBEX_OP_PUT, OBEX_HI_BODY, file + 1500, 1500);
+    client_send(b, n);
+    run(2000);
+    CHECK_EQ(os.data_len, 3000);
+    CHECK_EQ(P->obex_log.rx_len, 10);
+    CHECK(P->link_up);
+    os.ready = 0;
+    RUN_UNTIL(P->obex_log.rx_len >= 13, 1000);
+    CHECK_EQ(P->obex_log.rx_len, 13);
+    CHECK_EQ(P->obex_log.rx[10], OBEX_RSP_CONTINUE);
+
+    // Last packet with End-of-Body.
+    n = 0;
+    put_packet(b, &n, OBEX_OP_PUT | OBEX_FINAL, OBEX_HI_END_OF_BODY, file + 3000, 2000);
+    client_send(b, n);
+    RUN_UNTIL(P->obex_log.rx_len >= 16, 3000);
+    CHECK_EQ(P->obex_log.rx_len, 16);
+    CHECK_EQ(P->obex_log.rx[13], OBEX_RSP_SUCCESS);
+    CHECK_EQ(os.ends, 1);
+    CHECK_EQ(os.oks, 1);
+    CHECK_EQ(os.data_len, sizeof(file));
+    CHECK(memcmp(os.data, file, sizeof(file)) == 0);
+
+    static const uint8_t disc[] = {0x81, 0x00, 0x03};
+    client_send(disc, sizeof(disc));
+    RUN_UNTIL(P->obex_log.rx_len >= 19, 2000);
+    CHECK_EQ(P->obex_log.rx[16], OBEX_RSP_SUCCESS);
+    CHECK(!os.o.connected);
+
+    // A Put cut off by the link going ends as failed.
+    n = 0;
+    put_packet(b, &n, OBEX_OP_PUT, OBEX_HI_BODY, file, 100);
+    client_send(b, n);
+    RUN_UNTIL(P->obex_log.rx_len >= 22, 2000);
+    CHECK_EQ(os.begins, 2);
+    irlap_disconnect_request(&P->l);
+    RUN_UNTIL(!S->link_up, 2000);
+    CHECK_EQ(os.ends, 2);
+    CHECK_EQ(os.oks, 1);
+    CHECK_EQ(os.o.put, OBEX_PUT_IDLE);
+}
+
 void test_lmp(void)
 {
     test_close_waits();
@@ -778,4 +982,5 @@ void test_lmp(void)
     test_tx_ias();
     test_tx_tinytp();
     test_loopback();
+    test_obex_loopback();
 }

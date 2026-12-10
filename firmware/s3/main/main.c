@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Pollen as an IrLAP secondary: drives the MCP2122's 16XCLK from GPIO 7, runs
 // UART1 to the Click and answers discovery and connects from a PDA. IrLMP
-// serves IAS on LSAP 0, and Tiny TP on the OBEX and IrCOMM LSAPs accepts
+// serves IAS on LSAP 0. The OBEX server on LSAP 2 stores beamed objects in
+// /data/inbox through the storage task; Tiny TP on the IrCOMM LSAP accepts
 // connects and logs each SDU.
 #include <stdio.h>
 #include <string.h>
@@ -21,7 +22,9 @@
 #include "irlmp.h"
 #include "ias.h"
 #include "tinytp.h"
+#include "obex.h"
 #include "sir.h"
+#include "storage.h"
 
 #define PIN_IR_TX  4   // to the Click's RX (MCP2122 TX input)
 #define PIN_IR_RX  5   // from the Click's TX (MCP2122 RX output)
@@ -39,11 +42,12 @@
 
 static const char *TAG = "pollen";
 
-// Owned by the irda task only. About 10.5 KB, 8 KB and 8.5 KB each.
+// Owned by the irda task only. About 10.5 KB, 8 KB, 8.5 KB each and 4.5 KB.
 static irlap ir;
 static irlmp lmp;
 static ias_server ias;
 static tinytp obex_tp, ircomm_tp;
+static obex obex_srv;
 
 #define LSAP_OBEX   0x02
 #define LSAP_IRCOMM 0x03
@@ -57,7 +61,7 @@ static uint32_t cur_baud;
 enum {
     EV_RX, EV_TX, EV_ECHO, EV_DISCOVERY, EV_CONNECT_IND, EV_CONNECT, EV_DATA,
     EV_DISCONNECT, EV_BAUD, EV_OVERFLOW, EV_STATS, EV_IAS, EV_TTP_CONNECT, EV_SDU,
-    EV_TTP_DISCONNECT,
+    EV_TTP_DISCONNECT, EV_OBEX_CONNECT, EV_OBEX_DISCONNECT, EV_PUT_BEGIN,
 };
 
 typedef struct {
@@ -153,6 +157,20 @@ static void log_task(void *arg)
             break;
         case EV_TTP_DISCONNECT:
             ESP_LOGI(TAG, "%s: Tiny TP disconnected, reason %02lx", e.text, (unsigned long)e.v1);
+            break;
+        case EV_OBEX_CONNECT:
+            ESP_LOGI(TAG, "OBEX connect, version %lu.%lu, max packet %lu", (unsigned long)e.v1 >> 4,
+                     (unsigned long)e.v1 & 15, (unsigned long)e.v2);
+            break;
+        case EV_OBEX_DISCONNECT:
+            ESP_LOGI(TAG, "OBEX disconnect");
+            break;
+        case EV_PUT_BEGIN:
+            if (e.v1) {
+                ESP_LOGW(TAG, "OBEX put \"%s\" refused (%02lx)", e.text, (unsigned long)e.v1);
+            } else {
+                ESP_LOGI(TAG, "OBEX put \"%s\", length %ld", e.text, (long)(int32_t)e.v2);
+            }
             break;
         }
     }
@@ -352,6 +370,91 @@ static const tinytp_ops tp_ops = {
     .disconnect_indication = tp_disconnect,
 };
 
+// --- OBEX server on Tiny TP. Each Tiny TP connect is a fresh OBEX stream. ---
+
+static bool obex_send(void *user, const uint8_t *data, size_t n)
+{
+    return tinytp_send_stream(&obex_tp, data, n);
+}
+
+static void obex_connected(void *user, uint8_t version, uint16_t peer_max)
+{
+    log_ev e = {.kind = EV_OBEX_CONNECT, .v1 = version, .v2 = peer_max};
+    post(&e);
+}
+
+static void obex_disconnected(void *user)
+{
+    log_ev e = {.kind = EV_OBEX_DISCONNECT};
+    post(&e);
+}
+
+static int obex_put_begin(void *user, const char *name, const char *type, int64_t length)
+{
+    int r = storage_put_begin(name, type, length);
+    log_ev e = {.kind = EV_PUT_BEGIN, .v1 = (uint32_t)r, .v2 = (uint32_t)length};
+    snprintf(e.text, sizeof(e.text), "%s", name);
+    post(&e);
+    return r;
+}
+
+static void obex_put_data(void *user, const uint8_t *data, size_t n)
+{
+    storage_put_data(data, n);
+}
+
+static void obex_put_end(void *user, bool ok)
+{
+    storage_put_end(ok);
+}
+
+static int obex_put_ready(void *user)
+{
+    return storage_put_ready();
+}
+
+static const obex_ops obex_srv_ops = {
+    .send = obex_send,
+    .connect = obex_connected,
+    .disconnect = obex_disconnected,
+    .put_begin = obex_put_begin,
+    .put_data = obex_put_data,
+    .put_end = obex_put_end,
+    .put_ready = obex_put_ready,
+};
+
+static bool obex_tp_connect(void *user, const uint8_t *data, size_t n, uint8_t *reply,
+                            size_t *reply_len)
+{
+    tp_connect(user, data, n, reply, reply_len);
+    obex_reset(&obex_srv);
+    return true;
+}
+
+static void obex_tp_data(void *user, const uint8_t *sdu, size_t n)
+{
+    obex_rx(&obex_srv, sdu, n);
+}
+
+static void obex_tp_disconnect(void *user, uint8_t reason)
+{
+    tp_disconnect(user, reason);
+    obex_reset(&obex_srv);
+}
+
+// After each PDU and each poll: sends a Put reply held for storage room.
+static void obex_tp_pump(void *user)
+{
+    obex_resume(&obex_srv);
+}
+
+static const tinytp_ops obex_tp_ops = {
+    .connect_indication = obex_tp_connect,
+    .data_indication = obex_tp_data,
+    .disconnect_indication = obex_tp_disconnect,
+    .pump = obex_tp_pump,
+};
+
 static void start_services(void)
 {
     static const uint8_t lmp_support[3] = {0x01, 0x00, 0x00};   // IrLMP 1.1, no options
@@ -362,7 +465,8 @@ static void start_services(void)
     ias_add_octets(&ias, "Device", "IrLMPSupport", lmp_support, sizeof(lmp_support));
     ias_add_integer(&ias, "OBEX", "IrDA:TinyTP:LsapSel", LSAP_OBEX);
     ias_add_integer(&ias, "IrDA:IrCOMM", "IrDA:TinyTP:LsapSel", LSAP_IRCOMM);
-    tinytp_init(&obex_tp, &lmp, LSAP_OBEX, &tp_ops, (void *)"OBEX");
+    obex_init(&obex_srv, &obex_srv_ops, NULL);
+    tinytp_init(&obex_tp, &lmp, LSAP_OBEX, &obex_tp_ops, (void *)"OBEX");
     tinytp_init(&ircomm_tp, &lmp, LSAP_IRCOMM, &tp_ops, (void *)"IrCOMM");
 }
 
@@ -542,6 +646,11 @@ void app_main(void)
     gpio_set_level(PIN_RST, 1);
     vTaskDelay(pdMS_TO_TICKS(10));
     uart_flush_input(IR_UART);
+
+    // Before the irda task: storage writes stall the cache, so they happen
+    // in the storage task. CONFIG_UART_ISR_IN_IRAM keeps UART1 receiving
+    // meanwhile.
+    storage_init();
 
     log_q = xQueueCreate(64, sizeof(log_ev));
     xTaskCreate(log_task, "irlog", 4096, NULL, 2, NULL);

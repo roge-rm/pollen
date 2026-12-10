@@ -138,6 +138,25 @@ bool tinytp_send(tinytp *t, const uint8_t *sdu, size_t n)
     return true;
 }
 
+bool tinytp_send_stream(tinytp *t, const uint8_t *data, size_t n)
+{
+    size_t max = tinytp_max_sdu(t);
+    if (!tinytp_connected(t) || !max) {
+        return false;
+    }
+    size_t sdus = (n + max - 1) / max;
+    if (n + 2 * sdus > tinytp_tx_free(t)) {
+        return false;
+    }
+    while (n) {
+        size_t k = n < max ? n : max;
+        tinytp_send(t, data, k);
+        data += k;
+        n -= k;
+    }
+    return true;
+}
+
 static bool lsap_connect(void *user, uint8_t peer, const uint8_t *data, size_t n,
                          uint8_t *reply, size_t *reply_len)
 {

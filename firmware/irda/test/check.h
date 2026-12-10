@@ -29,5 +29,6 @@ void test_sir(void);
 void test_capture(void);
 void test_link(void);
 void test_lmp(void);
+void test_obex(void);
 
 #endif
