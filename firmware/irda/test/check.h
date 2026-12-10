@@ -30,6 +30,7 @@ void test_capture(void);
 void test_link(void);
 void test_lmp(void);
 void test_obex(void);
+void test_fatname(void);
 void test_obex_client(void);
 void test_beam(void);
 

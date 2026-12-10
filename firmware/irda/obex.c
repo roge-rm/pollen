@@ -118,9 +118,25 @@ size_t obex_utf16be_to_utf8(const uint8_t *in, size_t n, char *out, size_t outsz
 
 // --- Packets out ---
 
+// Sends what's held, oldest first.
+static void flush_out(obex *o)
+{
+    if (o->out_len && o->ops->send(o->user, o->out, o->out_len)) {
+        o->out_len = 0;
+    }
+}
+
+// Sends a reply, or holds it for obex_resume if the transport has no room.
 static void send_packet(obex *o, const uint8_t *p, size_t n)
 {
-    o->ops->send(o->user, p, n);
+    flush_out(o);
+    if (!o->out_len && o->ops->send(o->user, p, n)) {
+        return;
+    }
+    if (o->out_len + n <= sizeof(o->out)) {
+        memcpy(o->out + o->out_len, p, n);
+        o->out_len += n;
+    }
 }
 
 static void reply(obex *o, uint8_t code)
@@ -149,7 +165,10 @@ static void drop_put(obex *o)
     }
     o->put = OBEX_PUT_IDLE;
     o->waiting = false;
+    o->held_len = 0;
 }
+
+static void do_put(obex *o, const uint8_t *p, size_t n, bool final);
 
 // Sends code once put_ready says so.
 static void reply_when_ready(obex *o, uint8_t code)
@@ -161,6 +180,13 @@ static void reply_when_ready(obex *o, uint8_t code)
 
 void obex_resume(obex *o)
 {
+    flush_out(o);
+    if (o->held_len) {
+        size_t n = o->held_len;
+        o->held_len = 0;
+        do_put(o, o->pkt, n, o->held_final);
+        return;
+    }
     if (!o->waiting) {
         return;
     }
@@ -235,6 +261,12 @@ static void do_put(obex *o, const uint8_t *p, size_t n, bool final)
                 int r = o->ops->put_begin
                         ? o->ops->put_begin(o->user, o->name, o->type, o->length)
                         : OBEX_RSP_FORBIDDEN;
+                if (r == OBEX_WAIT) {
+                    // Keep the packet in pkt and run it again from obex_resume.
+                    o->held_len = n;
+                    o->held_final = final;
+                    return;
+                }
                 if (r) {
                     o->put = OBEX_PUT_IDLE;
                     o->puts_failed++;
@@ -307,7 +339,8 @@ static void handle_packet(obex *o, const uint8_t *p, size_t n)
 {
     uint8_t op = p[0];
     o->packets++;
-    if (o->waiting) {
+    if (o->waiting || o->out_of_turn) {
+        o->out_of_turn = false;
         // Nothing should come before our reply but Abort, Disconnect or a new
         // Connect. Any of those cancels the held reply.
         bool put = (op & ~OBEX_FINAL) == OBEX_OP_PUT;
@@ -352,6 +385,11 @@ static void handle_packet(obex *o, const uint8_t *p, size_t n)
 
 void obex_rx(obex *o, const uint8_t *data, size_t n)
 {
+    if (o->held_len && n) {
+        // The peer didn't wait for our reply; pkt is needed for what comes.
+        drop_put(o);
+        o->out_of_turn = true;
+    }
     while (n) {
         if (o->skip) {
             size_t k = n < o->skip ? n : o->skip;
@@ -360,6 +398,7 @@ void obex_rx(obex *o, const uint8_t *data, size_t n)
             n -= k;
             if (!o->skip) {
                 o->packets++;
+                o->out_of_turn = false;
                 drop_put(o);
                 // Abort can't be refused; anything else was too big for us.
                 reply(o, o->skip_op == OBEX_OP_ABORT ? OBEX_RSP_SUCCESS : OBEX_RSP_TOO_LARGE);
@@ -413,6 +452,8 @@ void obex_reset(obex *o)
     o->peer_version = 0;
     o->peer_max = DEFAULT_MAX;
     o->have = o->need = o->skip = 0;
+    o->out_len = 0;
+    o->out_of_turn = false;
 }
 
 void obex_init(obex *o, const obex_ops *ops, void *user)
@@ -425,5 +466,5 @@ void obex_init(obex *o, const obex_ops *ops, void *user)
 
 bool obex_waiting(const obex *o)
 {
-    return o->waiting;
+    return o->waiting || o->held_len;
 }

@@ -492,8 +492,27 @@ static void test_abort_and_drop(void)
     CHECK_EQ(t.result, OBEX_CLIENT_OK);
 }
 
+static void test_name_units(void)
+{
+    CHECK_EQ(obex_utf16_units(""), 0);
+    CHECK_EQ(obex_utf16_units("Memo.txt"), 8);
+    // Ü and 日 are one unit each, U+1F600 is two.
+    CHECK_EQ(obex_utf16_units("\xc3\x9c\xe6\x97\xa5\xf0\x9f\x98\x80"), 4);
+    // A name of exactly OBEX_NAME_UNITS goes whole.
+    char name[OBEX_NAME_UNITS + 2];
+    memset(name, 'a', OBEX_NAME_UNITS);
+    name[OBEX_NAME_UNITS] = 0;
+    uint8_t out[2 * OBEX_CLIENT_MAX_NAME];
+    CHECK_EQ(obex_utf8_to_utf16be(name, out, sizeof(out)), 2 * OBEX_NAME_UNITS + 2);
+    name[OBEX_NAME_UNITS] = 'b';
+    name[OBEX_NAME_UNITS + 1] = 0;
+    CHECK_EQ(obex_utf16_units(name), OBEX_NAME_UNITS + 1);
+    CHECK_EQ(obex_utf8_to_utf16be(name, out, sizeof(out)), 2 * OBEX_NAME_UNITS + 2);
+}
+
 void test_obex_client(void)
 {
+    test_name_units();
     test_small();
     test_big();
     test_names();

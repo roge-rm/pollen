@@ -1,14 +1,14 @@
 # Host tests for the IrDA library. Run with: make -C firmware/irda/test
 CC ?= gcc
-CFLAGS = -std=gnu99 -O1 -g -Wall -Wextra -Werror -I..
+CFLAGS = -std=gnu99 -O1 -g -Wall -Wextra -Werror -I.. -I../../s3/main
 OUT = build
 LIB = ../sir.c ../irlap.c ../irlmp.c ../ias.c ../tinytp.c ../obex.c ../obex_client.c ../beam.c
 HDRS = ../sir.h ../irlap.h ../irlmp.h ../ias.h ../tinytp.h ../obex.h ../obex_client.h ../beam.h
-SRCS = test_main.c test_sir.c test_capture.c test_link.c test_lmp.c test_obex.c test_obex_client.c test_beam.c $(LIB)
+SRCS = test_main.c test_sir.c test_capture.c test_link.c test_lmp.c test_obex.c test_obex_client.c test_beam.c test_fatname.c ../../s3/main/fatname.c $(LIB)
 
 all: run
 
-$(OUT)/irda_tests: $(SRCS) $(HDRS) check.h
+$(OUT)/irda_tests: $(SRCS) $(HDRS) ../../s3/main/fatname.h check.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -o $@ $(SRCS)
 

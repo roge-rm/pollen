@@ -442,7 +442,7 @@ bool ias_client_query(ias_client *c, const char *cls, const char *name,
 
 void ias_client_close(ias_client *c)
 {
-    if (c->state == IAS_CLIENT_IDLE) {
-        irlmp_disconnect_request(c->lmp, c->lsap, IRLMP_USER_REQUEST);
-    }
+    c->state = IAS_CLIENT_IDLE;
+    c->request_waiting = c->ack_waiting = false;
+    irlmp_disconnect_request(c->lmp, c->lsap, IRLMP_USER_REQUEST);
 }

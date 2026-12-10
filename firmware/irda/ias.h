@@ -117,8 +117,8 @@ bool ias_client_init(ias_client *c, irlmp *lmp, uint8_t lsap);
 // Returns false if busy, the names are too long or the connect can't go.
 bool ias_client_query(ias_client *c, const char *cls, const char *name,
                       ias_client_done done, void *user);
-// Closes a connection kept open. Does nothing while a query is under way
-// or with no connection.
+// Closes the connection to the peer's IAS, kept open or connecting or
+// with a query under way. A query under way ends with no call to done.
 void ias_client_close(ias_client *c);
 
 #endif

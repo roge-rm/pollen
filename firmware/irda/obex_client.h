@@ -17,7 +17,7 @@
 
 // Name sent, in UTF-16 units with its NUL. Longer names are cut at a
 // character, so Name, Type and Length always fit the 255-byte smallest packet.
-#define OBEX_CLIENT_MAX_NAME 80
+#define OBEX_CLIENT_MAX_NAME (OBEX_NAME_UNITS + 1)
 // Reply bytes kept; the rest of a longer reply is skipped.
 #define OBEX_CLIENT_RX_KEEP 64
 
@@ -110,5 +110,8 @@ bool obex_client_busy(const obex_client *c);
 // UTF-8 to UTF-16BE with a NUL, cut at a whole character to fit outsz.
 // Bad bytes become U+FFFD. Returns the bytes written, NUL included.
 size_t obex_utf8_to_utf16be(const char *in, uint8_t *out, size_t outsz);
+// UTF-16 units in a UTF-8 string, NUL not counted. More than
+// OBEX_NAME_UNITS means the name will be cut when sent.
+size_t obex_utf16_units(const char *in);
 
 #endif

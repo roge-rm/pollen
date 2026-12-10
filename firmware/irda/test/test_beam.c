@@ -488,8 +488,12 @@ static void test_lost_and_cancel(void)
     CHECK(beam_start(&P->b, 0, "Memo.txt", NULL, 100));
     RUN_UNTIL(P->b.stage == BEAM_QUERYING, 5000);
     beam_cancel(&P->b);
+    uint32_t t0 = w.t;
     RUN_UNTIL(w.done, 5000);
     CHECK_EQ(w.result, BEAM_CANCELLED);
+    // IAS closes with the query, so the link doesn't wait out BEAM_CLOSE_MS.
+    CHECK(w.t - t0 < BEAM_CLOSE_MS / 2);
+    CHECK_EQ(P->b.ias.state, IAS_CLIENT_IDLE);
     CHECK_EQ(P->l.state, IRLAP_NDM);
     CHECK_EQ(S->begins, 0);
 }

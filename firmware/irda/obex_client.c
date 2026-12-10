@@ -75,6 +75,16 @@ size_t obex_utf8_to_utf16be(const char *in, uint8_t *out, size_t outsz)
     return o;
 }
 
+size_t obex_utf16_units(const char *in)
+{
+    size_t n = 0;
+    const unsigned char *p = (const unsigned char *)in;
+    while (*p) {
+        n += next_utf8(&p) >= 0x10000 ? 2 : 1;
+    }
+    return n;
+}
+
 // --- Packets out ---
 
 static void send_pkt(obex_client *c)

@@ -176,6 +176,7 @@ static void ias_done(void *user, uint8_t result, uint32_t value)
 {
     beam *b = user;
     if (b->stage != BEAM_QUERYING) {
+        ias_client_close(&b->ias);   // kept open otherwise, holding up a close
         return;
     }
     if (b->cancel) {

@@ -13,6 +13,8 @@ typedef struct fake {
     int refuse;            // put_begin's answer
     int ready;             // put_ready's answer
     int ready_calls;
+    int begin_waits;       // put_begin answers OBEX_WAIT this many times
+    bool full;             // send has no room
     char name[OBEX_MAX_NAME];
     char type[OBEX_MAX_TYPE];
     int64_t length;
@@ -27,6 +29,9 @@ static obex o;
 static bool f_send(void *u, const uint8_t *d, size_t n)
 {
     (void)u;
+    if (f.full) {
+        return false;
+    }
     if (f.out_len + n <= sizeof(f.out)) {
         memcpy(f.out + f.out_len, d, n);
         f.out_len += n;
@@ -40,6 +45,10 @@ static void f_disconnect(void *u) { (void)u; f.discs++; }
 static int f_begin(void *u, const char *name, const char *type, int64_t length)
 {
     (void)u;
+    if (f.begin_waits) {
+        f.begin_waits--;
+        return OBEX_WAIT;
+    }
     f.begins++;
     strcpy(f.name, name);
     strcpy(f.type, type);
@@ -544,8 +553,87 @@ static void test_wait(void)
     CHECK(!f.last_ok);
 }
 
+// The transport has no room: replies are held and go in order later.
+static void test_no_room(void)
+{
+    reset();
+    f.full = true;
+    connect_tx();
+    static const uint8_t u[] = {0x10, 0x00, 0x03};
+    feed_all(u, sizeof(u));
+    CHECK_EQ(f.out_len, 0);
+    CHECK_EQ(o.out_len, 10);
+    obex_resume(&o);
+    CHECK_EQ(f.out_len, 0);
+    f.full = false;
+    obex_resume(&o);
+    EXPECT_OUT(0xa0, 0x00, 0x07, 0x10, 0x00, 0x10, 0x00, 0xd1, 0x00, 0x03);
+    CHECK_EQ(o.out_len, 0);
+    // A held reply is dropped with the stream.
+    f.full = true;
+    feed_all(u, sizeof(u));
+    obex_reset(&o);
+    f.full = false;
+    obex_resume(&o);
+    CHECK_EQ(f.out_len, 0);
+}
+
+// put_begin can't take it yet: the packet is held and run again.
+static void test_begin_wait(void)
+{
+    reset();
+    connect_tx();
+    f.out_len = 0;
+    pkt p;
+    p_begin(&p, OBEX_OP_PUT);
+    p_name(&p, "e.txt");
+    p_bytes(&p, OBEX_HI_BODY, "abc", 3);
+    p_end(&p);
+    f.begin_waits = 2;
+    feed_all(p.b, p.n);
+    CHECK_EQ(f.out_len, 0);
+    CHECK(obex_waiting(&o));
+    CHECK_EQ(f.begins, 0);
+    obex_resume(&o);
+    CHECK_EQ(f.out_len, 0);
+    obex_resume(&o);
+    EXPECT_OUT(0x90, 0x00, 0x03);
+    CHECK(!obex_waiting(&o));
+    CHECK_EQ(f.begins, 1);
+    CHECK(strcmp(f.name, "e.txt") == 0);
+    CHECK_EQ(f.data_len, 3);
+    CHECK(memcmp(f.data, "abc", 3) == 0);
+    static const uint8_t a[] = {0xff, 0x00, 0x03};
+    feed_all(a, sizeof(a));
+    EXPECT_OUT(0xa0, 0x00, 0x03);
+    CHECK_EQ(f.ends, 1);
+
+    // An Abort while held: answered, nothing begun or ended.
+    f.begin_waits = 1;
+    feed_all(p.b, p.n);
+    CHECK(obex_waiting(&o));
+    feed_all(a, sizeof(a));
+    EXPECT_OUT(0xa0, 0x00, 0x03);
+    CHECK(!obex_waiting(&o));
+    obex_resume(&o);
+    CHECK_EQ(f.out_len, 0);
+    CHECK_EQ(f.begins, 1);
+    CHECK_EQ(f.ends, 1);
+
+    // A Put while held is out of turn.
+    f.begin_waits = 1;
+    feed_all(p.b, p.n);
+    static const size_t cuts[] = {2};
+    feed(p.b, p.n, cuts, 1);
+    EXPECT_OUT(0xc0, 0x00, 0x03);
+    CHECK_EQ(f.begins, 1);
+    CHECK_EQ(o.put, OBEX_PUT_IDLE);
+}
+
 void test_obex(void)
 {
+    test_no_room();
+    test_begin_wait();
     test_connect();
     test_put();
     test_name();

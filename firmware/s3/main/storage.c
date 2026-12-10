@@ -16,8 +16,10 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
+#include "esp_partition.h"
 #include "wear_levelling.h"
 #include "obex.h"
+#include "fatname.h"
 
 static const char *TAG = "storage";
 
@@ -26,10 +28,10 @@ static const char *TAG = "storage";
 // while fewer than two are free and the peer can't overrun the pool.
 #define BUF_SIZE 4096
 #define NBUFS    16
-// Longest file name kept, in UTF-8 bytes. FAT allows 255 UTF-16 units.
-#define NAME_MAX_BYTES 100
+// Where a Put is written until it's whole. One Put at a time.
+#define TEMP_PATH STORAGE_INBOX "/.receiving.part"
 
-enum { MSG_OPEN, MSG_DATA, MSG_CLOSE, MSG_ABORT };
+enum { MSG_OPEN, MSG_DATA, MSG_CLOSE, MSG_ABORT, MSG_FORMAT };
 
 typedef struct {
     uint8_t kind;
@@ -39,7 +41,9 @@ typedef struct {
     int64_t length;      // MSG_OPEN: the Length header, -1 if none
 } msg;
 
-static bool mounted;
+// Mounted and not being formatted; Puts and sends are refused otherwise.
+static atomic_bool available;
+static bool mounted_fs;     // the storage task's own view
 static wl_handle_t wl = WL_INVALID_HANDLE;
 static QueueHandle_t free_q, work_q;
 
@@ -55,42 +59,9 @@ static uint8_t *cur;        // buffer being filled
 static size_t cur_len;
 static bool ending;         // put_end(true) sent its close
 static bool overflow;       // a buffer wasn't free when needed; data lost
+static bool end_lost;       // the close couldn't be queued; the Put fails
 
 // --- File names ---
-
-// Copies name to out (size outsz) as a FAT-safe name: no control or
-// reserved characters, no leading or trailing dots and spaces, cut to
-// NAME_MAX_BYTES at a UTF-8 character, keeping a short extension.
-static void safe_name(const char *name, char *out, size_t outsz)
-{
-    char tmp[OBEX_MAX_NAME];
-    size_t k = 0;
-    for (const char *p = name; *p && k + 1 < sizeof(tmp); p++) {
-        unsigned char c = (unsigned char)*p;
-        tmp[k++] = c < 0x20 || c == 0x7f || strchr("\"*/:<>?\\|", c) ? '_' : (char)c;
-    }
-    tmp[k] = 0;
-    char *s = tmp;
-    while (*s == ' ' || *s == '.') {
-        s++;
-    }
-    size_t n = strlen(s);
-    while (n && (s[n - 1] == ' ' || s[n - 1] == '.')) {
-        s[--n] = 0;
-    }
-    size_t max = outsz - 1 < NAME_MAX_BYTES ? outsz - 1 : NAME_MAX_BYTES;
-    if (n > max) {
-        const char *dot = strrchr(s, '.');
-        size_t ext = dot && strlen(dot) <= 10 ? strlen(dot) : 0;
-        size_t keep = max - ext;
-        while (keep && ((unsigned char)s[keep] & 0xc0) == 0x80) {
-            keep--;   // don't split a character
-        }
-        memmove(s + keep, s + n - ext, ext + 1);
-        n = keep + ext;
-    }
-    memcpy(out, s, n + 1);
-}
 
 // A name for an object that came with none, from its type.
 static const char *unnamed(const char *type)
@@ -127,6 +98,62 @@ static bool unique_path(const char *name, char *path, size_t size)
     return false;
 }
 
+// --- Mounting ---
+
+static esp_vfs_fat_mount_config_t mount_config(bool format)
+{
+    esp_vfs_fat_mount_config_t cfg = {
+        .format_if_mount_failed = format,
+        .max_files = 4,
+        .allocation_unit_size = 4096,
+    };
+    return cfg;
+}
+
+// After a mount: the folders, no stale temp file, and the free space.
+static void after_mount(void)
+{
+    mkdir(STORAGE_INBOX, 0775);
+    mkdir(STORAGE_OUTBOX, 0775);
+    unlink(TEMP_PATH);
+    uint64_t total = 0, free_bytes = 0;
+    esp_vfs_fat_info(STORAGE_BASE, &total, &free_bytes);
+    ESP_LOGI(TAG, "mounted %s, %llu KB free of %llu KB", STORAGE_BASE,
+             (unsigned long long)free_bytes / 1024, (unsigned long long)total / 1024);
+}
+
+// Formats the partition, mounted or not. If even a formatting mount fails
+// (wear levelling state it can't read), the partition is erased first.
+static bool format(void)
+{
+    esp_vfs_fat_mount_config_t cfg = mount_config(true);
+    esp_err_t err = ESP_OK;
+    if (!mounted_fs) {
+        err = esp_vfs_fat_spiflash_mount_rw_wl(STORAGE_BASE, "storage", &cfg, &wl);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "mount for format failed (%s), erasing the partition",
+                     esp_err_to_name(err));
+            const esp_partition_t *part = esp_partition_find_first(
+                ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_FAT, "storage");
+            if (!part || esp_partition_erase_range(part, 0, part->size) != ESP_OK) {
+                return false;
+            }
+            err = esp_vfs_fat_spiflash_mount_rw_wl(STORAGE_BASE, "storage", &cfg, &wl);
+        }
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "can't mount storage: %s", esp_err_to_name(err));
+            return false;
+        }
+        mounted_fs = true;
+    }
+    err = esp_vfs_fat_spiflash_format_cfg_rw_wl(STORAGE_BASE, "storage", &cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "format failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    return true;
+}
+
 // --- The storage task: the only one that writes files ---
 
 static void fail(uint32_t id, int code)
@@ -140,6 +167,7 @@ static int errno_code(void)
     return errno == ENOSPC ? OBEX_RSP_DATABASE_FULL : OBEX_RSP_INTERNAL_ERROR;
 }
 
+// Each Put is written to TEMP_PATH and renamed into inbox/ on a good close.
 static void storage_task(void *arg)
 {
     FILE *fp = NULL;
@@ -155,15 +183,15 @@ static void storage_task(void *arg)
             snprintf(name, sizeof(name), "%s", (const char *)m.buf);
             snprintf(type, sizeof(type), "%s", (const char *)m.buf + strlen((const char *)m.buf) + 1);
             xQueueSend(free_q, &m.buf, portMAX_DELAY);
+            if (fp) {
+                // The last Put's close never came.
+                fclose(fp);
+                unlink(TEMP_PATH);
+            }
             fp = NULL;
             failed = false;
             size = 0;
             started = esp_timer_get_time();
-            char safe[NAME_MAX_BYTES + 1];
-            safe_name(name, safe, sizeof(safe));
-            if (!safe[0]) {
-                snprintf(safe, sizeof(safe), "%s", unnamed(type));
-            }
             uint64_t total = 0, free_bytes = 0;
             if (m.length > 0 && esp_vfs_fat_info(STORAGE_BASE, &total, &free_bytes) == ESP_OK
                 && (uint64_t)m.length + 16384 > free_bytes) {
@@ -171,18 +199,11 @@ static void storage_task(void *arg)
                          (unsigned long long)free_bytes);
                 fail(m.id, OBEX_RSP_DATABASE_FULL);
                 failed = true;
-                path[0] = 0;
                 break;
             }
-            if (!unique_path(safe, path, sizeof(path))) {
-                fail(m.id, OBEX_RSP_INTERNAL_ERROR);
-                failed = true;
-                path[0] = 0;
-                break;
-            }
-            fp = fopen(path, "wb");
+            fp = fopen(TEMP_PATH, "wb");
             if (!fp) {
-                ESP_LOGE(TAG, "can't create %s: %s", path, strerror(errno));
+                ESP_LOGE(TAG, "can't create %s: %s", TEMP_PATH, strerror(errno));
                 fail(m.id, errno_code());
                 failed = true;
             }
@@ -190,7 +211,7 @@ static void storage_task(void *arg)
         }
         case MSG_DATA:
             if (fp && !failed && fwrite(m.buf, 1, m.len, fp) != m.len) {
-                ESP_LOGE(TAG, "writing %s: %s", path, strerror(errno));
+                ESP_LOGE(TAG, "writing %s: %s", TEMP_PATH, strerror(errno));
                 fail(m.id, errno_code());
                 failed = true;
             }
@@ -200,16 +221,33 @@ static void storage_task(void *arg)
         case MSG_CLOSE:
         case MSG_ABORT: {
             bool ok = m.kind == MSG_CLOSE && fp && !failed;
+            path[0] = 0;
             if (fp) {
                 if (fclose(fp) != 0 && ok) {
-                    ESP_LOGE(TAG, "closing %s: %s", path, strerror(errno));
+                    ESP_LOGE(TAG, "closing %s: %s", TEMP_PATH, strerror(errno));
                     fail(m.id, errno_code());
                     ok = false;
                 }
                 fp = NULL;
-                if (!ok) {
-                    unlink(path);
+            }
+            if (ok) {
+                char safe[OBEX_MAX_NAME];
+                bool cut;
+                fat_safe_name(name, safe, sizeof(safe), OBEX_NAME_UNITS, &cut);
+                if (cut) {
+                    ESP_LOGW(TAG, "\"%s\" cut to %d characters", name, OBEX_NAME_UNITS);
                 }
+                if (!safe[0]) {
+                    snprintf(safe, sizeof(safe), "%s", unnamed(type));
+                }
+                if (!unique_path(safe, path, sizeof(path)) || rename(TEMP_PATH, path) != 0) {
+                    ESP_LOGE(TAG, "can't save %s: %s", path, strerror(errno));
+                    fail(m.id, OBEX_RSP_INTERNAL_ERROR);
+                    ok = false;
+                }
+            }
+            if (!ok) {
+                unlink(TEMP_PATH);
             }
             int ms = (int)((esp_timer_get_time() - started) / 1000);
             ESP_LOGI(TAG, "put \"%s\" type \"%s\", %lu bytes, %s: %s (%d ms)", name, type,
@@ -218,6 +256,19 @@ static void storage_task(void *arg)
             atomic_store(&done_id, m.id);
             break;
         }
+        case MSG_FORMAT:
+            if (fp) {
+                fclose(fp);
+                fp = NULL;
+            }
+            ESP_LOGW(TAG, "formatting storage, everything on it goes");
+            if (format()) {
+                after_mount();
+                atomic_store(&available, true);
+            } else {
+                ESP_LOGE(TAG, "storage stays unavailable");
+            }
+            break;
         }
     }
 }
@@ -240,17 +291,18 @@ static void give_back(uint8_t *buf)
 
 int storage_put_begin(const char *name, const char *type, int64_t length)
 {
-    if (!mounted) {
+    if (!atomic_load(&available)) {
         return OBEX_RSP_UNAVAILABLE;
     }
     // One for the name, one to fill, one spare. Short only right after an
-    // aborted Put the storage task is still writing out.
+    // aborted Put the storage task is still writing out; obex asks again.
     if (uxQueueMessagesWaiting(free_q) < 3) {
-        return OBEX_RSP_UNAVAILABLE;
+        return OBEX_WAIT;
     }
     cur_id++;
     ending = false;
     overflow = false;
+    end_lost = false;
     uint8_t *nb;
     xQueueReceive(free_q, &nb, 0);
     size_t nl = strlen(name), tl = strlen(type);
@@ -303,16 +355,19 @@ void storage_put_end(bool ok)
     }
     cur = NULL;
     cur_len = 0;
-    // The work queue holds every buffer plus room for these, so this goes.
+    // The work queue holds every buffer plus room for these, so this should
+    // go. If not, the Put fails now and the next MSG_OPEN or a reboot
+    // deletes the temp file.
     if (!post(ok ? MSG_CLOSE : MSG_ABORT, NULL, 0, 0)) {
         ESP_LOGE(TAG, "work queue full at the end of a put");
+        end_lost = true;
     }
     ending = true;
 }
 
 int storage_put_ready(void)
 {
-    if (overflow) {
+    if (overflow || end_lost) {
         return OBEX_RSP_INTERNAL_ERROR;
     }
     if (ending) {
@@ -333,25 +388,23 @@ int storage_put_ready(void)
 
 // --- Setup ---
 
-bool storage_init(void)
+bool storage_available(void)
 {
-    esp_vfs_fat_mount_config_t cfg = {
-        .format_if_mount_failed = true,
-        .max_files = 4,
-        .allocation_unit_size = 4096,
-    };
-    esp_err_t err = esp_vfs_fat_spiflash_mount_rw_wl(STORAGE_BASE, "storage", &cfg, &wl);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "can't mount storage: %s", esp_err_to_name(err));
+    return atomic_load(&available);
+}
+
+bool storage_format(void)
+{
+    if (!work_q) {
         return false;
     }
-    mkdir(STORAGE_INBOX, 0775);
-    mkdir(STORAGE_OUTBOX, 0775);
-    uint64_t total = 0, free_bytes = 0;
-    esp_vfs_fat_info(STORAGE_BASE, &total, &free_bytes);
-    ESP_LOGI(TAG, "mounted %s, %llu KB free of %llu KB", STORAGE_BASE,
-             (unsigned long long)free_bytes / 1024, (unsigned long long)total / 1024);
+    atomic_store(&available, false);
+    msg m = {.kind = MSG_FORMAT};
+    return xQueueSend(work_q, &m, 0) == pdTRUE;
+}
 
+bool storage_init(void)
+{
     free_q = xQueueCreate(NBUFS, sizeof(uint8_t *));
     work_q = xQueueCreate(NBUFS + 8, sizeof(msg));
     for (int i = 0; i < NBUFS; i++) {
@@ -365,7 +418,18 @@ bool storage_init(void)
         }
         xQueueSend(free_q, &b, 0);
     }
+    // Never formats by itself: a FAT that won't mount may still hold files.
+    esp_vfs_fat_mount_config_t cfg = mount_config(false);
+    esp_err_t err = esp_vfs_fat_spiflash_mount_rw_wl(STORAGE_BASE, "storage", &cfg, &wl);
+    if (err == ESP_OK) {
+        mounted_fs = true;
+        after_mount();
+        atomic_store(&available, true);
+    } else {
+        ESP_LOGE(TAG, "can't mount storage (%s); beams are refused until \"format yes\"",
+                 esp_err_to_name(err));
+    }
+    // Started either way, so the console can format.
     xTaskCreate(storage_task, "storage", 6144, NULL, 5, NULL);
-    mounted = true;
-    return true;
+    return mounted_fs;
 }

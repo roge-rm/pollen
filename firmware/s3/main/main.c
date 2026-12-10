@@ -32,6 +32,7 @@
 #include "beam.h"
 #include "sir.h"
 #include "storage.h"
+#include "fatname.h"
 
 #define PIN_IR_TX  4   // to the Click's RX (MCP2122 TX input)
 #define PIN_IR_RX  5   // from the Click's TX (MCP2122 RX output)
@@ -458,6 +459,9 @@ static void obex_disconnected(void *user)
 static int obex_put_begin(void *user, const char *name, const char *type, int64_t length)
 {
     int r = storage_put_begin(name, type, length);
+    if (r == OBEX_WAIT) {
+        return r;   // asked again shortly; logged once it's answered
+    }
     log_ev e = {.kind = EV_PUT_BEGIN, .v1 = (uint32_t)r, .v2 = (uint32_t)length};
     snprintf(e.text, sizeof(e.text), "%s", name);
     post(&e);
@@ -523,7 +527,7 @@ static const tinytp_ops obex_tp_ops = {
 
 // --- Sending a file: the beam driver on the irda task ---
 
-enum { CMD_SEND, CMD_CANCEL };
+enum { CMD_SEND, CMD_CANCEL, CMD_FORMAT };
 
 typedef struct {
     uint8_t kind;
@@ -624,6 +628,15 @@ static const beam_ops send_ops = {
 
 static void handle_cmd(const send_cmd *c)
 {
+    if (c->kind == CMD_FORMAT) {
+        // Only with no file open on either side.
+        if (beam_busy(&bm) || irlap_connected(&ir)) {
+            send_error("format: busy, a send or a PDA link is under way", "");
+        } else if (!storage_format()) {
+            send_error("format: couldn't start", "");
+        }
+        return;
+    }
     if (c->kind == CMD_CANCEL) {
         if (beam_busy(&bm)) {
             beam_cancel(&bm);
@@ -640,6 +653,10 @@ static void handle_cmd(const send_cmd *c)
         send_error("busy, a PDA is connected", "");
         return;
     }
+    if (!storage_available()) {
+        send_error("storage isn't available", "");
+        return;
+    }
     send_fp = fopen(c->path, "rb");
     if (!send_fp) {
         send_error("can't open ", c->path);
@@ -647,6 +664,11 @@ static void handle_cmd(const send_cmd *c)
     }
     const char *slash = strrchr(c->path, '/');
     const char *name = slash ? slash + 1 : c->path;
+    if (obex_utf16_units(name) > OBEX_NAME_UNITS) {
+        log_ev e = {.kind = EV_SEND_ERROR};
+        snprintf(e.text, sizeof(e.text), "name cut to %d characters: %.80s", OBEX_NAME_UNITS, name);
+        post(&e);
+    }
     snprintf(send_name, sizeof(send_name), "%.63s", name);
     send_pos = 0;
     send_size = c->size;
@@ -803,6 +825,7 @@ static void irda_task(void *arg)
 //   send PATH [ADDR]    send /data/PATH (spaces allowed), to the device at
 //                       ADDR (8 hex digits) if given
 //   cancel              stop the send under way
+//   format yes          format the storage partition, erasing it
 // Directory listings and stat run here; the irda task does the rest.
 
 static void list_dir(const char *dir)
@@ -878,7 +901,7 @@ static void cmd_send(char *args)
     while (*path == '/') {
         path++;
     }
-    if (strstr(path, "..")) {
+    if (!fat_path_ok(path)) {
         printf("send: stay under %s\n", STORAGE_BASE);
         return;
     }
@@ -908,11 +931,18 @@ static void run_command(char *line)
         list_dir(STORAGE_OUTBOX);
     } else if (strcmp(line, "send") == 0) {
         cmd_send(args);
+    } else if (strcmp(line, "format") == 0) {
+        if (strcmp(args + strspn(args, " \t"), "yes") != 0) {
+            printf("format erases everything in %s; type \"format yes\" to do it\n", STORAGE_BASE);
+            return;
+        }
+        send_cmd c = {.kind = CMD_FORMAT};
+        xQueueSend(cmd_q, &c, portMAX_DELAY);
     } else if (strcmp(line, "cancel") == 0) {
         send_cmd c = {.kind = CMD_CANCEL};
         xQueueSend(cmd_q, &c, portMAX_DELAY);
     } else if (*line) {
-        printf("commands: ls, send PATH [ADDR], cancel\n");
+        printf("commands: ls, send PATH [ADDR], cancel, format yes\n");
     }
 }
 

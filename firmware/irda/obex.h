@@ -23,6 +23,12 @@
 #endif
 // Name as UTF-8 with its NUL; longer names are cut at a character.
 #define OBEX_MAX_NAME 256
+// Longest name we send or store, in UTF-16 units without the NUL. It keeps
+// Name, Type and Length within the 255-byte smallest packet when sending;
+// stored names are cut to it too, so a name goes both ways unchanged.
+#define OBEX_NAME_UNITS 79
+// Replies held while the transport has no room.
+#define OBEX_OUT_HELD 16
 // Type (an ASCII MIME type) with its NUL; longer ones are cut.
 #define OBEX_MAX_TYPE 64
 
@@ -64,21 +70,22 @@
 #define OBEX_HI_WHO         0x4a
 #define OBEX_HI_CONNECTION  0xcb
 
-// put_ready's answer to hold the reply until obex_resume.
+// put_begin's and put_ready's answer to hold the reply until obex_resume.
 #define OBEX_WAIT (-1)
 
 // Callbacks. send is required, the rest are optional; with no put_begin
 // every Put is refused. Strings and data are only valid during the call.
 typedef struct obex_ops {
-    // Writes bytes of a packet to the transport. False if there's no room
-    // or no link; the packet is then lost.
+    // Writes bytes of a packet to the transport, all or none. False if
+    // there's no room; the reply is held and tried again from obex_resume.
     bool (*send)(void *user, const uint8_t *data, size_t n);
     // The peer connected or disconnected at the OBEX level.
     void (*connect)(void *user, uint8_t version, uint16_t peer_max);
     void (*disconnect)(void *user);
     // A Put's first body bytes are here. name is UTF-8, "" if none was
     // given; type is "" if none; length is -1 if not given. Return 0 to
-    // take it, or a response code (e.g. OBEX_RSP_FORBIDDEN) to refuse.
+    // take it, a response code (e.g. OBEX_RSP_FORBIDDEN) to refuse, or
+    // OBEX_WAIT to hold the packet and ask again from obex_resume.
     int (*put_begin)(void *user, const char *name, const char *type, int64_t length);
     // Body bytes, in order. Copy them; never called with 0 bytes.
     void (*put_data)(void *user, const uint8_t *data, size_t n);
@@ -121,6 +128,14 @@ typedef struct obex {
     // A reply held by put_ready: its code once ready.
     bool waiting;
     uint8_t wait_code;
+    // A Put packet held by put_begin's OBEX_WAIT, still in pkt.
+    size_t held_len;
+    bool held_final;
+    // Bytes came while a Put was held, so the next packet is out of turn.
+    bool out_of_turn;
+    // Reply bytes the transport had no room for.
+    uint8_t out[OBEX_OUT_HELD];
+    size_t out_len;
 
     // Counts for tests and logs.
     unsigned packets, puts_ok, puts_failed;
@@ -129,7 +144,8 @@ typedef struct obex {
 void obex_init(obex *o, const obex_ops *ops, void *user);
 // Bytes from the transport, any slice of the stream.
 void obex_rx(obex *o, const uint8_t *data, size_t n);
-// Asks put_ready again for a held reply. Cheap if nothing is held.
+// Sends replies held for room, and asks put_begin or put_ready again for a
+// held Put. Cheap if nothing is held.
 void obex_resume(obex *o);
 // The transport connected or went: ends a Put with put_end(false) and
 // drops any partial packet.
