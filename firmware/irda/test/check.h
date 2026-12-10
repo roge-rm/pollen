@@ -34,5 +34,9 @@ void test_fatname(void);
 void test_obex_client(void);
 void test_beam(void);
 void test_owner(void);
+void test_modem(void);
+void test_dialup(void);
+void test_bytering(void);
+void test_cmdargs(void);
 
 #endif

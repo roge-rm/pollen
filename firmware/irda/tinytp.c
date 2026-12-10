@@ -33,6 +33,15 @@ size_t tinytp_tx_free(const tinytp *t)
     return TINYTP_TX_BUF - t->tx_len;
 }
 
+size_t tinytp_queued(const tinytp *t)
+{
+    size_t k = 0;
+    for (size_t i = 0; i + 2 <= t->tx_len; k++) {
+        i += 2 + ((size_t)t->txbuf[i] << 8 | t->txbuf[i + 1]);
+    }
+    return k;
+}
+
 bool tinytp_connected(const tinytp *t)
 {
     return irlmp_connected(t->lmp, t->lsap) && !t->closing;

@@ -85,6 +85,8 @@ size_t tinytp_max_sdu(const tinytp *t);
 bool tinytp_send_stream(tinytp *t, const uint8_t *data, size_t n);
 // Bytes free for tinytp_send, its length bytes included.
 size_t tinytp_tx_free(const tinytp *t);
+// SDUs queued and not yet wholly sent.
+size_t tinytp_queued(const tinytp *t);
 // Connected and not closing.
 bool tinytp_connected(const tinytp *t);
 // Sends what's queued, then disconnects. Nothing more can be sent meanwhile.

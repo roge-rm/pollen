@@ -2,10 +2,13 @@
 // Pollen as an IrLAP secondary: drives the MCP2122's 16XCLK from GPIO 7, runs
 // UART1 to the Click and answers discovery and connects from a PDA. IrLMP
 // serves IAS on LSAP 0. The OBEX server on LSAP 2 stores beamed objects in
-// /data/inbox through the storage task; Tiny TP on the IrCOMM LSAP accepts
-// connects and logs each SDU. A serial console on UART0 lists the files and
-// sends one to a PDA (beam.h), as IrLAP primary for the length of the send.
-// The storage partition is also a USB drive; storage.h says who has it when.
+// /data/inbox through the storage task. IrCOMM on LSAP 3 (3-wire raw on 4)
+// answers as an IR modem or a direct link (dialup.h), and once the call is up
+// the line carries PPP to lwIP, out to the internet over Wi-Fi with NAPT
+// (pppserver.h, wifi.h). A serial console on UART0 lists the files and sends
+// one to a PDA (beam.h), as IrLAP primary for the length of the send, and
+// sets up Wi-Fi. The storage partition is also a USB drive; storage.h says
+// who has it when.
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -13,6 +16,7 @@
 #include <stdbool.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <time.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -25,15 +29,23 @@
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_rom_sys.h"
+#include "esp_heap_caps.h"
+#include "esp_netif.h"
+#include "nvs_flash.h"
+#include "lwip/ip4_addr.h"
 #include "irlap.h"
 #include "irlmp.h"
 #include "ias.h"
 #include "tinytp.h"
 #include "obex.h"
+#include "dialup.h"
 #include "beam.h"
 #include "sir.h"
 #include "storage.h"
 #include "fatname.h"
+#include "cmdargs.h"
+#include "pppserver.h"
+#include "wifi.h"
 
 #define PIN_IR_TX  4   // to the Click's RX (MCP2122 TX input)
 #define PIN_IR_RX  5   // from the Click's TX (MCP2122 RX output)
@@ -45,24 +57,26 @@
 
 // 1 logs every frame in and out (address, control, length) and echoes.
 #define LOG_FRAMES 1
+// 1 logs the first bytes of each chunk of PPP from the PDA.
+#define LOG_PPP_RX 0
 
 // Poll period for irlap timers, in ms. Needs CONFIG_FREERTOS_HZ=1000.
 #define POLL_MS    2
 
 static const char *TAG = "pollen";
 
-// Owned by the irda task only. About 10.5 KB, 8 KB, 8.5 KB each and 4.5 KB.
+// Owned by the irda task only. About 10.5 KB, 8 KB, 8.5 KB, 13.5 KB and 4.5 KB.
 static irlap ir;
 static irlmp lmp;
 static ias_server ias;
-static tinytp obex_tp, ircomm_tp;
+static tinytp obex_tp;
+static dialup dial;
 static obex obex_srv;
 static beam bm;
 
 #define LSAP_OBEX   0x02
 #define LSAP_IRCOMM 0x03
-// SDU bytes logged, the rest only counted.
-#define SDU_LOG_MAX 256
+#define LSAP_IRCOMM_RAW 0x04
 static QueueHandle_t uart_q;
 static QueueHandle_t log_q;
 static QueueHandle_t cmd_q;   // console to irda task
@@ -71,7 +85,7 @@ static uint32_t cur_baud;
 // Log records go to a low priority task so printing never holds up a reply.
 enum {
     EV_RX, EV_TX, EV_ECHO, EV_DISCOVERY, EV_CONNECT_IND, EV_CONNECT, EV_DATA,
-    EV_DISCONNECT, EV_BAUD, EV_OVERFLOW, EV_STATS, EV_IAS, EV_TTP_CONNECT, EV_SDU,
+    EV_DISCONNECT, EV_BAUD, EV_OVERFLOW, EV_STATS, EV_IAS, EV_TTP_CONNECT, EV_DIALUP, EV_PPP_RX,
     EV_TTP_DISCONNECT, EV_OBEX_CONNECT, EV_OBEX_DISCONNECT, EV_PUT_BEGIN,
     EV_DATA_OUT, EV_FOUND, EV_SEND_STAGE, EV_SEND_PROGRESS, EV_SEND_DONE, EV_SEND_ERROR,
 };
@@ -164,13 +178,39 @@ static void log_task(void *arg)
             ESP_LOGI(TAG, "%s: Tiny TP connect, credit %lu, max SDU %lu, user data %s",
                      e.text, (unsigned long)e.v2, (unsigned long)e.v3, line);
             break;
-        case EV_SDU:
-            hex(line, e.data, e.n);
-            if (e.v2 == 0) {
-                ESP_LOGI(TAG, "%s: SDU %lu bytes: %s", e.text, (unsigned long)e.v1, line);
-            } else {
-                ESP_LOGI(TAG, "%s:   +%lu: %s", e.text, (unsigned long)e.v2, line);
+        case EV_DIALUP:
+            switch (e.v1) {
+            case DIALUP_EV_OPEN:
+                ESP_LOGI(TAG, "IrCOMM connect, %s", e.v2 == IRCOMM_RAW ? "3-wire raw" : "cooked");
+                break;
+            case DIALUP_EV_CLOSE:
+                ESP_LOGI(TAG, "IrCOMM closed");
+                break;
+            case DIALUP_EV_COMMAND:
+                ESP_LOGI(TAG, "modem: AT%s", e.text);
+                break;
+            case DIALUP_EV_RESULT:
+                if (e.v2 == MODEM_CONNECT) {
+                    ESP_LOGI(TAG, "modem: CONNECT, call up");
+                } else {
+                    ESP_LOGI(TAG, "modem:   %s", e.text);
+                }
+                break;
+            case DIALUP_EV_DIRECT:
+                ESP_LOGI(TAG, "IrCOMM direct link (%s)", e.text);
+                break;
+            case DIALUP_EV_PPP:
+                ESP_LOGI(TAG, "line: PPP starts%s", e.v2 ? ", login prompt skipped" : "");
+                break;
+            case DIALUP_EV_HANGUP:
+                ESP_LOGI(TAG, "line: hang up");
+                break;
             }
+            break;
+        case EV_PPP_RX:
+            hex(line, e.data, e.n);
+            ESP_LOGI(TAG, "PPP in %lu bytes: %s%s", (unsigned long)e.v1, line,
+                     e.v1 > e.n ? " ..." : "");
             break;
         case EV_TTP_DISCONNECT:
             ESP_LOGI(TAG, "%s: Tiny TP disconnected, reason %02lx", e.text, (unsigned long)e.v1);
@@ -384,7 +424,7 @@ static void on_reset(void *user)
     irlmp_link_up(&lmp);
 }
 
-// --- IAS and Tiny TP users: log only for now. user is the service name. ---
+// --- IAS and OBEX Tiny TP logs. user is the service name. ---
 
 static void on_ias_query(void *user, const char *cls, const char *name, uint8_t result)
 {
@@ -393,14 +433,9 @@ static void on_ias_query(void *user, const char *cls, const char *name, uint8_t 
     post(&e);
 }
 
-static tinytp *tp_of(const char *name)
-{
-    return strcmp(name, "OBEX") == 0 ? &obex_tp : &ircomm_tp;
-}
-
 static bool tp_connect(void *user, const uint8_t *data, size_t n, uint8_t *reply, size_t *reply_len)
 {
-    const tinytp *t = tp_of(user);
+    const tinytp *t = &obex_tp;
     log_ev e = {.kind = EV_TTP_CONNECT, .v2 = t->send_credit, .v3 = t->peer_max_sdu,
                 .n = n < sizeof(e.data) ? n : sizeof(e.data)};
     memcpy(e.data, data, e.n);
@@ -410,21 +445,6 @@ static bool tp_connect(void *user, const uint8_t *data, size_t n, uint8_t *reply
     return true;
 }
 
-static void tp_data(void *user, const uint8_t *sdu, size_t n)
-{
-    // The first SDU_LOG_MAX bytes, a log line per 32.
-    size_t shown = n < SDU_LOG_MAX ? n : SDU_LOG_MAX;
-    size_t off = 0;
-    do {
-        log_ev e = {.kind = EV_SDU, .v1 = n, .v2 = off};
-        e.n = shown - off < sizeof(e.data) ? shown - off : sizeof(e.data);
-        memcpy(e.data, sdu + off, e.n);
-        snprintf(e.text, sizeof(e.text), "%s", (const char *)user);
-        post(&e);
-        off += e.n;
-    } while (off < shown);
-}
-
 static void tp_disconnect(void *user, uint8_t reason)
 {
     log_ev e = {.kind = EV_TTP_DISCONNECT, .v1 = reason};
@@ -432,10 +452,48 @@ static void tp_disconnect(void *user, uint8_t reason)
     post(&e);
 }
 
-static const tinytp_ops tp_ops = {
-    .connect_indication = tp_connect,
-    .data_indication = tp_data,
-    .disconnect_indication = tp_disconnect,
+
+// --- Dial-up on IrCOMM. Once the call is up its bytes go to the PPP
+// server, which hands its own back through pppserver_pump. ---
+
+static uint32_t dial_now(void *user)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+static void dial_ppp_start(void *user)
+{
+    pppserver_start();
+}
+
+static void dial_ppp_rx(void *user, const uint8_t *data, size_t n)
+{
+#if LOG_PPP_RX
+    log_ev e = {.kind = EV_PPP_RX, .v1 = n, .n = n < sizeof(e.data) ? n : sizeof(e.data)};
+    memcpy(e.data, data, e.n);
+    post(&e);
+#endif
+    pppserver_rx(data, n);
+}
+
+static void dial_ppp_stop(void *user)
+{
+    pppserver_stop();
+}
+
+static void dial_event(void *user, dialup_event ev, int code, const char *text)
+{
+    log_ev e = {.kind = EV_DIALUP, .v1 = ev, .v2 = (uint32_t)code};
+    snprintf(e.text, sizeof(e.text), "%s", text ? text : "");
+    post(&e);
+}
+
+static const dialup_ops dial_ops = {
+    .now_ms = dial_now,
+    .ppp_start = dial_ppp_start,
+    .ppp_rx = dial_ppp_rx,
+    .ppp_stop = dial_ppp_stop,
+    .event = dial_event,
 };
 
 // --- OBEX server on Tiny TP. Each Tiny TP connect is a fresh OBEX stream. ---
@@ -716,10 +774,11 @@ static void start_services(void)
     ias_add_string(&ias, "Device", "DeviceName", "Pollen");
     ias_add_octets(&ias, "Device", "IrLMPSupport", lmp_support, sizeof(lmp_support));
     ias_add_integer(&ias, "OBEX", "IrDA:TinyTP:LsapSel", LSAP_OBEX);
-    ias_add_integer(&ias, "IrDA:IrCOMM", "IrDA:TinyTP:LsapSel", LSAP_IRCOMM);
     obex_init(&obex_srv, &obex_srv_ops, NULL);
     tinytp_init(&obex_tp, &lmp, LSAP_OBEX, &obex_tp_ops, (void *)"OBEX");
-    tinytp_init(&ircomm_tp, &lmp, LSAP_IRCOMM, &tp_ops, (void *)"IrCOMM");
+    if (!dialup_init(&dial, &lmp, &ias, LSAP_IRCOMM, LSAP_IRCOMM_RAW, &dial_ops, NULL)) {
+        ESP_LOGE(TAG, "IrCOMM: no free LSAP or IAS room");
+    }
     if (!beam_init(&bm, &ir, &lmp, &send_ops, NULL)) {
         ESP_LOGE(TAG, "no free LSAPs for sending");
     }
@@ -828,7 +887,10 @@ static void irda_task(void *arg)
             handle_cmd(&cmd);
         }
         irlap_poll(&ir);
+        // lwIP's output into the line before IrLMP pulls from it.
+        pppserver_pump(&dial);
         irlmp_poll(&lmp);
+        dialup_poll(&dial);
         beam_poll(&bm);
 
         // Decoder counts every 10 s when they change.
@@ -854,6 +916,11 @@ static void irda_task(void *arg)
 //   cancel              stop the send under way
 //   format yes          format the storage partition, erasing it
 //   usb                 who has the volume, and whether a computer is attached
+//   wifi                Wi-Fi state; wifi SSID PASSWORD joins a network and
+//                       saves it, with quotes around words that have spaces
+//                       ("My Net") and "" for no password; wifi off forgets
+//   tz [TZ]             time zone, a POSIX TZ string, e.g. EST5EDT,M3.2.0,M11.1.0
+//   net                 PPP state and counts
 // Directory listings and stat run here; the irda task does the rest. Each
 // command that uses /data first takes the volume back from the USB host.
 
@@ -966,6 +1033,72 @@ static void cmd_send(char *args)
     xQueueSend(cmd_q, &c, portMAX_DELAY);
 }
 
+// wifi, wifi off, or wifi SSID PASSWORD with "" around words with spaces.
+static void cmd_wifi(char *args)
+{
+    char *argv[2];
+    bool quoted[2];
+    int n = cmdargs_split(args, argv, quoted, 2);
+    if (n == 0) {
+        wifi_print();
+    } else if (n == 1 && !quoted[0] && strcmp(argv[0], "off") == 0) {
+        wifi_forget();
+        printf("wifi: network forgotten\n");
+    } else if (n != 2) {
+        printf("usage: wifi SSID PASSWORD, e.g. wifi \"My Net\" secret123, or wifi Cafe \"\" "
+               "for no password; wifi off forgets\n");
+    } else if (!wifi_set(argv[0], argv[1])) {
+        printf("wifi: the SSID takes 1 to %d bytes, the password 8 to %d characters, "
+               "64 hex digits, or none\n", WIFI_SSID_MAX, WIFI_PASS_MAX - 1);
+    } else {
+        printf("wifi: saved \"%s\", joining\n", argv[0]);
+    }
+}
+
+static void cmd_tz(char *args)
+{
+    char *argv[1];
+    int n = cmdargs_split(args, argv, NULL, 1);
+    if (n == 1 && !tz_set(argv[0])) {
+        printf("tz: a POSIX TZ string with no spaces, e.g. UTC0 or EST5EDT,M3.2.0,M11.1.0\n");
+        return;
+    }
+    if (n < 0) {
+        printf("usage: tz [TZ]\n");
+        return;
+    }
+    time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    char buf[40];
+    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S %Z", &tm);
+    printf("tz: %s, local time %s%s\n", tz_get(), buf, tm.tm_year < 120 ? " (not set yet)" : "");
+}
+
+static void cmd_net(void)
+{
+    pppserver_state st;
+    pppserver_status(&st);
+    char peer[16] = "none";
+    if (st.peer_ip) {
+        ip4_addr_t a = {.addr = st.peer_ip};
+        ip4addr_ntoa_r(&a, peer, sizeof(peer));
+    }
+    char ours[16];
+    ip4_addr_t o = {.addr = st.server_ip};
+    ip4addr_ntoa_r(&o, ours, sizeof(ours));
+    printf("net: PPP %s%s, PDA %s, Pollen %s, NAPT %s, Wi-Fi %s\n", st.phase,
+           st.line ? ", call up" : "", peer, ours, st.napt ? "on" : "off",
+           wifi_connected() ? "up" : "down");
+    printf("net: this call in %lu bytes, out %lu bytes; ring drops %lu, rx drops %lu, %lu calls\n",
+           (unsigned long)st.bytes_in, (unsigned long)st.bytes_out, (unsigned long)st.ring_drops,
+           (unsigned long)st.rx_drops, (unsigned long)st.calls);
+    printf("net: free heap %u bytes internal (lowest %u), %u PSRAM\n",
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+}
+
 static void run_command(char *line)
 {
     while (*line == ' ' || *line == '\t') {
@@ -1008,9 +1141,23 @@ static void run_command(char *line)
     } else if (strcmp(line, "cancel") == 0) {
         send_cmd c = {.kind = CMD_CANCEL};
         xQueueSend(cmd_q, &c, portMAX_DELAY);
+    } else if (strcmp(line, "wifi") == 0) {
+        cmd_wifi(args);
+    } else if (strcmp(line, "tz") == 0) {
+        cmd_tz(args);
+    } else if (strcmp(line, "net") == 0) {
+        cmd_net();
     } else if (*line) {
-        printf("commands: ls, send PATH [ADDR], cancel, format yes, usb\n");
+        printf("commands: ls, send PATH [ADDR], cancel, format yes, usb, wifi [SSID PASSWORD | off],"
+               " tz [TZ], net\n");
     }
+}
+
+// A wifi line with arguments may hold the password, so it isn't echoed.
+static bool has_secret(const char *line)
+{
+    line += strspn(line, " \t");
+    return strncmp(line, "wifi", 4) == 0 && (line[4] == ' ' || line[4] == '\t');
 }
 
 static void console_task(void *arg)
@@ -1031,7 +1178,7 @@ static void console_task(void *arg)
                 printf("line too long\n");
             } else if (len) {
                 line[len] = 0;
-                printf("> %s\n", line);
+                printf("> %s\n", has_secret(line) ? "wifi ..." : line);
                 run_command(line);
             }
             len = 0;
@@ -1115,9 +1262,26 @@ void app_main(void)
     // meanwhile.
     storage_init();
 
+    // NVS for the Wi-Fi network and time zone, then lwIP, PPP and Wi-Fi.
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        err = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(err);
+    ESP_ERROR_CHECK(esp_netif_init());
+    if (!pppserver_init()) {
+        ESP_LOGE(TAG, "PPP server: out of memory");
+    }
+    wifi_init();
+    ESP_LOGI(TAG, "free heap %u bytes internal, %u PSRAM",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+
     log_q = xQueueCreate(64, sizeof(log_ev));
     cmd_q = xQueueCreate(4, sizeof(send_cmd));
     xTaskCreate(log_task, "irlog", 4096, NULL, 2, NULL);
-    xTaskCreate(irda_task, "irda", 8192, NULL, 10, NULL);
+    // Core 1, away from Wi-Fi and lwIP on core 0, for the IrLAP turnaround.
+    xTaskCreatePinnedToCore(irda_task, "irda", 8192, NULL, 10, NULL, 1);
     xTaskCreate(console_task, "console", 6144, NULL, 3, NULL);
 }

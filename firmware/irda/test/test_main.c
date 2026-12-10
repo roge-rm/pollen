@@ -16,6 +16,10 @@ int main(void)
     test_obex_client();
     test_beam();
     test_owner();
+    test_modem();
+    test_dialup();
+    test_bytering();
+    test_cmdargs();
     printf("%d checks, %d failed\n", check_count, check_failures);
     return check_failures ? 1 : 0;
 }
