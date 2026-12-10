@@ -104,13 +104,21 @@ typedef struct ias_client {
     bool request_waiting, ack_waiting;
     ias_client_done done;
     void *user;
+    // Set to keep the connection to the peer's IAS open after an answer,
+    // until ias_client_close. Some peers (Palm) drop the IrLAP link as soon
+    // as no LSAP connection is left.
+    bool keep_open;
 } ias_client;
 
 // Binds local LSAP lsap (irlmp_free_lsap gives one).
 bool ias_client_init(ias_client *c, irlmp *lmp, uint8_t lsap);
-// Connects to the peer's IAS, asks, disconnects and calls done once.
+// Connects to the peer's IAS (or uses the connection kept open), asks,
+// disconnects unless keep_open is set and calls done once.
 // Returns false if busy, the names are too long or the connect can't go.
 bool ias_client_query(ias_client *c, const char *cls, const char *name,
                       ias_client_done done, void *user);
+// Closes a connection kept open. Does nothing while a query is under way
+// or with no connection.
+void ias_client_close(ias_client *c);
 
 #endif

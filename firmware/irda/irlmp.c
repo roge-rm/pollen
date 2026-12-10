@@ -57,7 +57,7 @@ void irlmp_unbind(irlmp *m, uint8_t lsap)
 
 uint8_t irlmp_free_lsap(const irlmp *m)
 {
-    for (uint8_t lsap = 0x10; lsap < IRLMP_CONNECTIONLESS; lsap++) {
+    for (uint8_t lsap = 0x01; lsap < IRLMP_CONNECTIONLESS; lsap++) {
         if (!find((irlmp *)m, lsap)) {
             return lsap;
         }

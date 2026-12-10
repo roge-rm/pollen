@@ -13,7 +13,7 @@
 #include "irlmp.h"
 
 // Largest SDU we reassemble; longer ones are dropped. Offered to the peer as
-// MaxSduSize on our own connects.
+// MaxSduSize on our own connects when offer_max_sdu is set.
 #ifndef TINYTP_MAX_SDU
 #define TINYTP_MAX_SDU 4096
 #endif
@@ -65,11 +65,16 @@ typedef struct tinytp {
     // tinytp_disconnect_request is waiting for queued SDUs to go.
     bool closing;
     uint8_t close_reason;
+    // Set to send MaxSduSize in our connect requests. Off, the request is
+    // just the credit byte, as Palm sends it; a Palm T|X answers a connect
+    // with parameters by closing the link.
+    bool offer_max_sdu;
 } tinytp;
 
 // Binds lsap on lmp.
 bool tinytp_init(tinytp *t, irlmp *lmp, uint8_t lsap, const tinytp_ops *ops, void *user);
-// Connects to peer_lsap with up to TINYTP_MAX_CONNECT_DATA bytes of user data.
+// Connects to peer_lsap with up to TINYTP_MAX_CONNECT_DATA bytes of user data,
+// offering MaxSduSize only if offer_max_sdu is set.
 bool tinytp_connect_request(tinytp *t, uint8_t peer_lsap, const uint8_t *data, size_t n);
 // Queues an SDU of at most tinytp_max_sdu() bytes; it goes as credit comes.
 // Returns false if not connected, too big or there's no room.

@@ -276,17 +276,22 @@ bool tinytp_connect_request(tinytp *t, uint8_t peer_lsap, const uint8_t *data, s
         return false;
     }
     uint8_t pdu[IRLMP_MAX_CONNECT_DATA];
-    pdu[0] = FLAG_BIT | TINYTP_INITIAL_CREDIT;
-    pdu[1] = 4;            // parameter bytes
-    pdu[2] = PI_MAX_SDU;
-    pdu[3] = 2;
-    pdu[4] = (uint8_t)(TINYTP_MAX_SDU >> 8);
-    pdu[5] = (uint8_t)TINYTP_MAX_SDU;
+    size_t i = 0;
+    if (t->offer_max_sdu) {
+        pdu[i++] = FLAG_BIT | TINYTP_INITIAL_CREDIT;
+        pdu[i++] = 4;            // parameter bytes
+        pdu[i++] = PI_MAX_SDU;
+        pdu[i++] = 2;
+        pdu[i++] = (uint8_t)(TINYTP_MAX_SDU >> 8);
+        pdu[i++] = (uint8_t)TINYTP_MAX_SDU;
+    } else {
+        pdu[i++] = TINYTP_INITIAL_CREDIT;
+    }
     if (n) {
-        memcpy(pdu + 6, data, n);
+        memcpy(pdu + i, data, n);
     }
     reset(t);
-    return irlmp_connect_request(t->lmp, t->lsap, peer_lsap, pdu, 6 + n);
+    return irlmp_connect_request(t->lmp, t->lsap, peer_lsap, pdu, i + n);
 }
 
 void tinytp_disconnect_request(tinytp *t, uint8_t reason)

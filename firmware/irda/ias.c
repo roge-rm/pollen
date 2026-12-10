@@ -269,7 +269,7 @@ static void client_finish(ias_client *c, uint8_t result, uint32_t value)
     bool was_connected = irlmp_connected(c->lmp, c->lsap);
     c->state = IAS_CLIENT_IDLE;
     c->request_waiting = c->ack_waiting = false;
-    if (was_connected) {
+    if (was_connected && !c->keep_open) {
         irlmp_disconnect_request(c->lmp, c->lsap, IRLMP_USER_REQUEST);
     }
     if (c->done) {
@@ -428,9 +428,21 @@ bool ias_client_query(ias_client *c, const char *cls, const char *name,
     }
     c->done = done;
     c->user = user;
+    if (irlmp_connected(c->lmp, c->lsap)) {
+        // Still connected from the last query.
+        client_confirm(c, NULL, 0);
+        return true;
+    }
     if (!irlmp_connect_request(c->lmp, c->lsap, IRLMP_IAS_LSAP, NULL, 0)) {
         return false;
     }
     c->state = IAS_CLIENT_CONNECTING;
     return true;
+}
+
+void ias_client_close(ias_client *c)
+{
+    if (c->state == IAS_CLIENT_IDLE) {
+        irlmp_disconnect_request(c->lmp, c->lsap, IRLMP_USER_REQUEST);
+    }
 }

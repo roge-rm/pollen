@@ -102,7 +102,8 @@ void irlmp_init(irlmp *m, irlap *lap);
 // range or the table is full.
 bool irlmp_bind(irlmp *m, uint8_t lsap, const irlmp_lsap_ops *ops, void *user);
 void irlmp_unbind(irlmp *m, uint8_t lsap);
-// A free LSAP from 0x10 up for an outgoing connect, or 0xff if none.
+// The lowest free LSAP from 0x01 up for an outgoing connect, as Palm picks
+// them, or 0xff if none. Bind servers first so they keep their numbers.
 uint8_t irlmp_free_lsap(const irlmp *m);
 
 // From irlap's callbacks. An irlap reset is link_down then link_up.

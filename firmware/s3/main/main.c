@@ -3,16 +3,22 @@
 // UART1 to the Click and answers discovery and connects from a PDA. IrLMP
 // serves IAS on LSAP 0. The OBEX server on LSAP 2 stores beamed objects in
 // /data/inbox through the storage task; Tiny TP on the IrCOMM LSAP accepts
-// connects and logs each SDU.
+// connects and logs each SDU. A serial console on UART0 lists the files and
+// sends one to a PDA (beam.h), as IrLAP primary for the length of the send.
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
+#include <ctype.h>
 #include <stdbool.h>
+#include <dirent.h>
+#include <sys/stat.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "driver/uart.h"
+#include "driver/uart_vfs.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_random.h"
@@ -23,6 +29,7 @@
 #include "ias.h"
 #include "tinytp.h"
 #include "obex.h"
+#include "beam.h"
 #include "sir.h"
 #include "storage.h"
 
@@ -48,6 +55,7 @@ static irlmp lmp;
 static ias_server ias;
 static tinytp obex_tp, ircomm_tp;
 static obex obex_srv;
+static beam bm;
 
 #define LSAP_OBEX   0x02
 #define LSAP_IRCOMM 0x03
@@ -55,6 +63,7 @@ static obex obex_srv;
 #define SDU_LOG_MAX 256
 static QueueHandle_t uart_q;
 static QueueHandle_t log_q;
+static QueueHandle_t cmd_q;   // console to irda task
 static uint32_t cur_baud;
 
 // Log records go to a low priority task so printing never holds up a reply.
@@ -62,6 +71,7 @@ enum {
     EV_RX, EV_TX, EV_ECHO, EV_DISCOVERY, EV_CONNECT_IND, EV_CONNECT, EV_DATA,
     EV_DISCONNECT, EV_BAUD, EV_OVERFLOW, EV_STATS, EV_IAS, EV_TTP_CONNECT, EV_SDU,
     EV_TTP_DISCONNECT, EV_OBEX_CONNECT, EV_OBEX_DISCONNECT, EV_PUT_BEGIN,
+    EV_DATA_OUT, EV_FOUND, EV_SEND_STAGE, EV_SEND_PROGRESS, EV_SEND_DONE, EV_SEND_ERROR,
 };
 
 typedef struct {
@@ -118,6 +128,11 @@ static void log_task(void *arg)
             hex(line, e.data, e.n);
             ESP_LOGI(TAG, "data %u bytes: %s%s", (unsigned)e.v1, line, e.v1 > e.n ? " ..." : "");
             break;
+        case EV_DATA_OUT:
+            hex(line, e.data, e.n);
+            ESP_LOGI(TAG, "data out %u bytes: %s%s", (unsigned)e.v1, line,
+                     e.v1 > e.n ? " ..." : "");
+            break;
         case EV_DISCONNECT:
             if (e.v1 == 5) {
                 ESP_LOGI(TAG, "link reset by the primary");
@@ -171,6 +186,39 @@ static void log_task(void *arg)
             } else {
                 ESP_LOGI(TAG, "OBEX put \"%s\", length %ld", e.text, (long)(int32_t)e.v2);
             }
+            break;
+        case EV_FOUND:
+            ESP_LOGI(TAG, "send: discovery found %lu device(s)%s", (unsigned long)e.v1,
+                     e.v2 ? ", air busy" : "");
+            break;
+        case EV_SEND_STAGE: {
+            static const char *stages[] = {"idle", "discovering", "connecting", "looking up OBEX",
+                                           "opening Tiny TP", "sending", "closing"};
+            if (e.v1 == BEAM_CONNECTING) {
+                hex(line, e.data, e.n);
+                ESP_LOGI(TAG, "send: connecting to %08lx \"%s\" hints %s", (unsigned long)e.v2,
+                         e.nick, line);
+            } else {
+                ESP_LOGI(TAG, "send: %s", e.v1 < 7 ? stages[e.v1] : "?");
+            }
+            break;
+        }
+        case EV_SEND_PROGRESS:
+            ESP_LOGI(TAG, "send: %lu of %lu bytes", (unsigned long)e.v1, (unsigned long)e.v2);
+            break;
+        case EV_SEND_DONE:
+            if (e.v1 == BEAM_OK) {
+                ESP_LOGI(TAG, "send: %s sent, %lu bytes in %lu ms", e.text, (unsigned long)e.v3,
+                         (unsigned long)e.v4);
+            } else if (e.v2) {
+                ESP_LOGW(TAG, "send: %s failed: %s (OBEX %02lx)", e.text,
+                         beam_result_text(e.v1), (unsigned long)e.v2);
+            } else {
+                ESP_LOGW(TAG, "send: %s failed: %s", e.text, beam_result_text(e.v1));
+            }
+            break;
+        case EV_SEND_ERROR:
+            ESP_LOGW(TAG, "send: %s", e.text);
             break;
         }
     }
@@ -235,6 +283,13 @@ static void ir_send(void *user, const uint8_t *buf, size_t n)
             last_tx_len = fl;
             memcpy(last_tx, tx_log_dec.buf, fl < sizeof(last_tx) ? fl : sizeof(last_tx));
             log_frame(EV_TX, tx_log_dec.buf, fl);
+            // An I frame: log the LM-PDU it carries, resends included.
+            if (fl > 2 && (tx_log_dec.buf[1] & 1) == 0) {
+                log_ev e = {.kind = EV_DATA_OUT, .v1 = fl - 2};
+                e.n = fl - 2 < sizeof(e.data) ? fl - 2 : sizeof(e.data);
+                memcpy(e.data, tx_log_dec.buf + 2, e.n);
+                post(&e);
+            }
         }
     }
 #endif
@@ -285,11 +340,21 @@ static bool on_connect_ind(void *user, uint32_t peer)
     return true;
 }
 
+static void on_discovery_confirm(void *user, const irlap_device *devs, int n, bool media_busy)
+{
+    if (beam_busy(&bm)) {
+        log_ev e = {.kind = EV_FOUND, .v1 = n, .v2 = media_busy};
+        post(&e);
+    }
+    beam_discovery_confirm(&bm, devs, n, media_busy);
+}
+
 static void on_connect(void *user, uint32_t peer, uint32_t baud)
 {
     log_ev e = {.kind = EV_CONNECT, .v1 = peer, .v2 = baud};
     post(&e);
     irlmp_link_up(&lmp);
+    beam_link_up(&bm);
 }
 
 static void on_data(void *user, const uint8_t *data, size_t n)
@@ -305,6 +370,7 @@ static void on_disconnect(void *user, irlap_reason reason)
     log_ev e = {.kind = EV_DISCONNECT, .v1 = reason};
     post(&e);
     irlmp_link_down(&lmp);
+    beam_link_down(&bm, reason);
 }
 
 // The primary reset the link: irlap dropped its queue, so IrLMP starts over.
@@ -455,6 +521,143 @@ static const tinytp_ops obex_tp_ops = {
     .pump = obex_tp_pump,
 };
 
+// --- Sending a file: the beam driver on the irda task ---
+
+enum { CMD_SEND, CMD_CANCEL };
+
+typedef struct {
+    uint8_t kind;
+    uint32_t addr;          // 0 for the first device found
+    uint32_t size;
+    char path[160];
+} send_cmd;
+
+// The file under way. Reads happen on the irda task, one OBEX packet (at
+// most OBEX_MAX_PACKET bytes) per reply from the PDA; a FAT read of that
+// size from internal flash takes about a millisecond, which is short next
+// to the IrLAP turnaround. No storage writes run meanwhile, since receiving
+// needs the link we're using.
+static FILE *send_fp;
+static long send_pos;
+static uint32_t send_size;
+static int64_t send_start_us, send_logged_us;
+static char send_name[64];
+
+// The OBEX Type for a file name. Palm's Exchange Manager routes .prc, .pdb
+// and the rest by their extension, so those go with no Type.
+static const char *type_for(const char *name)
+{
+    const char *dot = strrchr(name, '.');
+    if (!dot) {
+        return NULL;
+    }
+    if (strcasecmp(dot, ".vcf") == 0) {
+        return "text/x-vCard";
+    }
+    if (strcasecmp(dot, ".vcs") == 0) {
+        return "text/x-vCalendar";
+    }
+    if (strcasecmp(dot, ".txt") == 0) {
+        return "text/plain";
+    }
+    return NULL;
+}
+
+static void send_error(const char *msg, const char *arg)
+{
+    log_ev e = {.kind = EV_SEND_ERROR};
+    snprintf(e.text, sizeof(e.text), "%.40s%.80s", msg, arg);
+    post(&e);
+}
+
+static long send_read(void *user, uint32_t off, uint8_t *buf, size_t n)
+{
+    if (!send_fp || (off != send_pos && fseek(send_fp, off, SEEK_SET) != 0)) {
+        return OBEX_READ_ERROR;
+    }
+    size_t r = fread(buf, 1, n, send_fp);
+    send_pos = off + r;
+    if (r < n && ferror(send_fp)) {
+        return OBEX_READ_ERROR;
+    }
+    return (long)r;
+}
+
+static void send_stage(void *user, beam_stage stage, const irlap_device *dev)
+{
+    log_ev e = {.kind = EV_SEND_STAGE, .v1 = stage, .v2 = dev->addr, .n = dev->hint_len};
+    memcpy(e.data, dev->hints, dev->hint_len);
+    memcpy(e.nick, dev->nickname, sizeof(e.nick));
+    e.nick[sizeof(e.nick) - 1] = 0;
+    post(&e);
+}
+
+// Logged once a second at most, and at the end.
+static void send_progress(void *user, uint32_t done, uint32_t total)
+{
+    int64_t t = esp_timer_get_time();
+    if (done == total || t - send_logged_us >= 1000000) {
+        send_logged_us = t;
+        log_ev e = {.kind = EV_SEND_PROGRESS, .v1 = done, .v2 = total};
+        post(&e);
+    }
+}
+
+static void send_done(void *user, beam_result result, uint8_t code)
+{
+    if (send_fp) {
+        fclose(send_fp);
+        send_fp = NULL;
+    }
+    log_ev e = {.kind = EV_SEND_DONE, .v1 = result, .v2 = code, .v3 = send_size,
+                .v4 = (uint32_t)((esp_timer_get_time() - send_start_us) / 1000)};
+    snprintf(e.text, sizeof(e.text), "%s", send_name);
+    post(&e);
+}
+
+static const beam_ops send_ops = {
+    .read = send_read,
+    .stage = send_stage,
+    .progress = send_progress,
+    .done = send_done,
+};
+
+static void handle_cmd(const send_cmd *c)
+{
+    if (c->kind == CMD_CANCEL) {
+        if (beam_busy(&bm)) {
+            beam_cancel(&bm);
+        } else {
+            send_error("nothing to cancel", "");
+        }
+        return;
+    }
+    if (beam_busy(&bm)) {
+        send_error("a send is already under way", "");
+        return;
+    }
+    if (irlap_connected(&ir)) {
+        send_error("busy, a PDA is connected", "");
+        return;
+    }
+    send_fp = fopen(c->path, "rb");
+    if (!send_fp) {
+        send_error("can't open ", c->path);
+        return;
+    }
+    const char *slash = strrchr(c->path, '/');
+    const char *name = slash ? slash + 1 : c->path;
+    snprintf(send_name, sizeof(send_name), "%.63s", name);
+    send_pos = 0;
+    send_size = c->size;
+    send_start_us = send_logged_us = esp_timer_get_time();
+    if (!beam_start(&bm, c->addr, name, type_for(name), c->size)) {
+        fclose(send_fp);
+        send_fp = NULL;
+        send_error("busy, IrLAP isn't idle", "");
+    }
+}
+
 static void start_services(void)
 {
     static const uint8_t lmp_support[3] = {0x01, 0x00, 0x00};   // IrLMP 1.1, no options
@@ -468,6 +671,9 @@ static void start_services(void)
     obex_init(&obex_srv, &obex_srv_ops, NULL);
     tinytp_init(&obex_tp, &lmp, LSAP_OBEX, &obex_tp_ops, (void *)"OBEX");
     tinytp_init(&ircomm_tp, &lmp, LSAP_IRCOMM, &tp_ops, (void *)"IrCOMM");
+    if (!beam_init(&bm, &ir, &lmp, &send_ops, NULL)) {
+        ESP_LOGE(TAG, "no free LSAPs for sending");
+    }
 }
 
 static const irlap_ops ops = {
@@ -476,6 +682,7 @@ static const irlap_ops ops = {
     .set_baud = ir_set_baud,
     .random = ir_random,
     .discovery_indication = on_discovery,
+    .discovery_confirm = on_discovery_confirm,
     .connect_indication = on_connect_ind,
     .connect_confirm = on_connect,
     .data_indication = on_data,
@@ -567,8 +774,13 @@ static void irda_task(void *arg)
                 break;
             }
         }
+        send_cmd cmd;
+        if (xQueueReceive(cmd_q, &cmd, 0)) {
+            handle_cmd(&cmd);
+        }
         irlap_poll(&ir);
         irlmp_poll(&lmp);
+        beam_poll(&bm);
 
         // Decoder counts every 10 s when they change.
         int64_t t = esp_timer_get_time();
@@ -581,6 +793,160 @@ static void irda_task(void *arg)
                             .v3 = ir.dec.overrun, .v4 = ir.dec.aborted};
                 post(&e);
             }
+        }
+    }
+}
+
+// --- Serial console on UART0, the log port ---
+// One command a line, ended by CR or LF:
+//   ls                  inbox/ and outbox/ with sizes
+//   send PATH [ADDR]    send /data/PATH (spaces allowed), to the device at
+//                       ADDR (8 hex digits) if given
+//   cancel              stop the send under way
+// Directory listings and stat run here; the irda task does the rest.
+
+static void list_dir(const char *dir)
+{
+    DIR *d = opendir(dir);
+    if (!d) {
+        printf("%s: can't open\n", dir);
+        return;
+    }
+    printf("%s/\n", dir + sizeof(STORAGE_BASE));
+    int n = 0;
+    struct dirent *de;
+    char path[300];
+    while ((de = readdir(d))) {
+        struct stat st;
+        snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+        if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+            printf("  %8ld  %s\n", (long)st.st_size, de->d_name);
+        } else {
+            printf("  %8s  %s/\n", "", de->d_name);
+        }
+        n++;
+    }
+    closedir(d);
+    if (!n) {
+        printf("  (empty)\n");
+    }
+}
+
+static bool is_addr(const char *s)
+{
+    if (strlen(s) != 8) {
+        return false;
+    }
+    for (int i = 0; i < 8; i++) {
+        if (!isxdigit((unsigned char)s[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The path is the rest of the line, spaces and all; a last word of exactly
+// 8 hex digits is the device address instead.
+static void cmd_send(char *args)
+{
+    char *path = args + strspn(args, " \t");
+    size_t len = strlen(path);
+    while (len && (path[len - 1] == ' ' || path[len - 1] == '\t')) {
+        path[--len] = 0;
+    }
+    uint32_t addr = 0;
+    char *last = strrchr(path, ' ');
+    char *tab = strrchr(path, '\t');
+    if (tab > last) {
+        last = tab;
+    }
+    if (last && is_addr(last + 1)) {
+        addr = strtoul(last + 1, NULL, 16);
+        while (last > path && (last[-1] == ' ' || last[-1] == '\t')) {
+            last--;
+        }
+        *last = 0;
+    }
+    if (!*path) {
+        printf("usage: send PATH [ADDR], e.g. send inbox/Memo.txt\n");
+        return;
+    }
+    // Paths are under /data, given with or without it.
+    if (strncmp(path, STORAGE_BASE "/", sizeof(STORAGE_BASE)) == 0) {
+        path += sizeof(STORAGE_BASE);
+    }
+    while (*path == '/') {
+        path++;
+    }
+    if (strstr(path, "..")) {
+        printf("send: stay under %s\n", STORAGE_BASE);
+        return;
+    }
+    send_cmd c = {.kind = CMD_SEND, .addr = addr};
+    snprintf(c.path, sizeof(c.path), STORAGE_BASE "/%s", path);
+    struct stat st;
+    if (stat(c.path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        printf("send: no file %s\n", c.path);
+        return;
+    }
+    c.size = (uint32_t)st.st_size;
+    printf("send: %s, %lu bytes\n", c.path, (unsigned long)c.size);
+    xQueueSend(cmd_q, &c, portMAX_DELAY);
+}
+
+static void run_command(char *line)
+{
+    while (*line == ' ' || *line == '\t') {
+        line++;
+    }
+    char *args = line + strcspn(line, " \t");
+    if (*args) {
+        *args++ = 0;
+    }
+    if (strcmp(line, "ls") == 0) {
+        list_dir(STORAGE_INBOX);
+        list_dir(STORAGE_OUTBOX);
+    } else if (strcmp(line, "send") == 0) {
+        cmd_send(args);
+    } else if (strcmp(line, "cancel") == 0) {
+        send_cmd c = {.kind = CMD_CANCEL};
+        xQueueSend(cmd_q, &c, portMAX_DELAY);
+    } else if (*line) {
+        printf("commands: ls, send PATH [ADDR], cancel\n");
+    }
+}
+
+static void console_task(void *arg)
+{
+    // The driver for reading; the log keeps writing through it.
+    ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0, 512, 0, 0, NULL, 0));
+    uart_vfs_dev_use_driver(UART_NUM_0);
+    char line[200];
+    size_t len = 0;
+    bool too_long = false;
+    for (;;) {
+        uint8_t ch;
+        if (uart_read_bytes(UART_NUM_0, &ch, 1, portMAX_DELAY) != 1) {
+            continue;
+        }
+        if (ch == '\r' || ch == '\n') {
+            if (too_long) {
+                printf("line too long\n");
+            } else if (len) {
+                line[len] = 0;
+                printf("> %s\n", line);
+                run_command(line);
+            }
+            len = 0;
+            too_long = false;
+        } else if (ch == 8 || ch == 0x7f) {
+            if (len) {
+                len--;
+            }
+        } else if (len + 1 < sizeof(line)) {
+            line[len++] = (char)ch;
+        } else {
+            too_long = true;
         }
     }
 }
@@ -653,6 +1019,8 @@ void app_main(void)
     storage_init();
 
     log_q = xQueueCreate(64, sizeof(log_ev));
+    cmd_q = xQueueCreate(4, sizeof(send_cmd));
     xTaskCreate(log_task, "irlog", 4096, NULL, 2, NULL);
     xTaskCreate(irda_task, "irda", 8192, NULL, 10, NULL);
+    xTaskCreate(console_task, "console", 6144, NULL, 3, NULL);
 }

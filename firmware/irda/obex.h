@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// IrOBEX 1.2 over a byte stream, written from the spec. Server side for now:
+// IrOBEX 1.2 over a byte stream, written from the spec. Server side:
 // Connect, Disconnect, Put (streamed to the platform), Abort, and a refusal
-// for everything else. The client side (Connect, Put of a file, Disconnect)
-// comes later and shares the packet reassembly, header parsing and packet
-// building in obex.c.
+// for everything else. The client is in obex_client.h.
 //
 // OBEX over Tiny TP with no MaxSduSize means no Tiny TP SAR: one OBEX packet
 // can span several SDUs, so obex_rx takes any slice of the stream and

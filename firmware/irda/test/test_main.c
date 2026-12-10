@@ -12,6 +12,8 @@ int main(void)
     test_link();
     test_lmp();
     test_obex();
+    test_obex_client();
+    test_beam();
     printf("%d checks, %d failed\n", check_count, check_failures);
     return check_failures ? 1 : 0;
 }

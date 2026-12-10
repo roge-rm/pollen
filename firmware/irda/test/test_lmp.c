@@ -498,9 +498,9 @@ static void test_loopback(void)
 {
     setup(false, 64);
     CHECK(ias_client_init(&P->client, &P->m, irlmp_free_lsap(&P->m)));
-    CHECK_EQ(P->client.lsap, 0x10);
+    CHECK_EQ(P->client.lsap, 0x01);
     uint8_t obex_lsap = irlmp_free_lsap(&P->m);
-    CHECK_EQ(obex_lsap, 0x11);
+    CHECK_EQ(obex_lsap, 0x02);
     CHECK(tinytp_init(&P->obex, &P->m, obex_lsap, &ttp_ops, &P->obex_log));
     CHECK(!ias_client_query(&P->client, "OBEX", "IrDA:TinyTP:LsapSel", ias_done, P));  // no link
     connect_link();
@@ -530,6 +530,7 @@ static void test_loopback(void)
 
     // Open Tiny TP to the LSAP IAS gave, with user data both ways.
     static const uint8_t hello[] = {0x01, 0x02, 0x03};
+    P->obex.offer_max_sdu = true;   // so Pollen's SDUs below are segmented
     CHECK(tinytp_connect_request(&P->obex, found_lsap, hello, 3));
     RUN_UNTIL(P->obex_log.confirms, 1000);
     CHECK_EQ(P->obex_log.confirms, 1);
@@ -759,7 +760,8 @@ static void test_bad_confirm(void)
     int before = P->pdus;
     CHECK(tinytp_connect_request(&S->ircomm, 0x05, NULL, 0));
     RUN_UNTIL(P->pdus > before, 1000);
-    EXPECT(P->pdu[before], P->pdu_len[before], 0x85, 0x03, 0x01, 0x00, 0x87, 0x04, 0x01, 0x02, 0x10, 0x00);
+    // Just the credit byte, as a Palm sends it.
+    EXPECT(P->pdu[before], P->pdu_len[before], 0x85, 0x03, 0x01, 0x00, 0x07);
     static const uint8_t confirm[] = {0x83, 0x05, 0x81, 0x00};
     size_t n;
     const uint8_t *r = exchange(confirm, sizeof(confirm), &n);
@@ -768,6 +770,13 @@ static void test_bad_confirm(void)
     CHECK_EQ(S->ircomm_log.discs, 1);
     CHECK_EQ(S->ircomm_log.reason, 0xff);
     CHECK(!irlmp_connected(&S->m, 0x03));
+
+    // Asked for, MaxSduSize goes as a parameter.
+    S->ircomm.offer_max_sdu = true;
+    before = P->pdus;
+    CHECK(tinytp_connect_request(&S->ircomm, 0x05, NULL, 0));
+    RUN_UNTIL(P->pdus > before, 1000);
+    EXPECT(P->pdu[before], P->pdu_len[before], 0x85, 0x03, 0x01, 0x00, 0x87, 0x04, 0x01, 0x02, 0x10, 0x00);
 }
 
 // --- OBEX over the loopback: Pollen's OBEX server on LSAP 2 ---
