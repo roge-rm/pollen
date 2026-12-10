@@ -1,20 +1,18 @@
 # Pollen
 
-A standalone, battery powered IrDA and Bluetooth box for PDAs like the Palm.
+A standalone, battery powered IrDA box for PDAs like the Palm.
 
 - Internet: Pollen joins your Wi-Fi by itself, and the PDA dials up over IR to get online through it.
-- Bluetooth: PDAs with Bluetooth can dial up and beam through it too, and an Android phone can share its internet and files with it.
 - Files: plug Pollen into a computer and it shows up as a USB drive. Files you put in `outbox` can be beamed to the PDA, and whatever the PDA beams lands in `inbox`.
 
-It has a small OLED screen, a rotary encoder and a few buttons, and runs the IrDA and Bluetooth side itself, so the PDA needs nothing extra.
+It has a small OLED screen, a rotary encoder and a few buttons, and runs the IrDA side itself, so the PDA needs nothing extra.
 
 ## Parts
 
 - ESP32-S3 dev board with native USB (built on an N16R8, two USB-C ports)
-- ESP32 dev board (ESP32-WROOM-32) for Bluetooth Classic
 - MikroE IrDA 3 Click (MIKROE-2871): Vishay TFDU4101 transceiver and Microchip MCP2122 encoder
 - SSD1306 0.96" OLED (I2C)
-- Clickable rotary encoder and a few push buttons
+- Clickable rotary encoder and four push buttons
 - LiPo battery with a charge/boost board and a power switch
 - Female to female jumper wires
 
@@ -35,11 +33,9 @@ The IrDA 3 Click comes with a 1.8432 MHz oscillator (Y1) on the MCP2122's 16XCLK
 | Click | TX (MCP2122 RX out) | GPIO 5 |
 | Click | RST | GPIO 6 |
 | Click | AN (16XCLK after the rework) | GPIO 7 |
-| OLED | SDA / SCL | GPIO 8 / 9 (planned) |
-| Encoder | A / B / switch | GPIO 10 / 11 / 12 (planned) |
-| Buttons | | GPIO 13, 14, 16 (planned) |
-| ESP32 (Bluetooth) | RX / TX | GPIO 17 / 18 (planned) |
-| ESP32 (Bluetooth) | EN / wake | GPIO 1 / 2 (planned) |
+| OLED | SDA / SCL | GPIO 1 / 2 (planned) |
+| Encoder | A / B / switch | GPIO 15 / 16 / 17 (planned) |
+| Buttons | | GPIO 18, 8, 41, 42 (planned) |
 
 The battery goes through the charge/boost board and power switch into the S3 board's 5 V pin.
 
@@ -58,7 +54,7 @@ The IrDA stack in `firmware/irda` is plain C with no ESP-IDF calls. Its tests ru
 
 ## Status
 
-Work in progress. Pollen answers IrLAP discovery and connects to a Palm T|X at up to 115200. Service lookup, file beaming, dial-up and Bluetooth come next.
+Work in progress. Pollen answers IrLAP discovery and connects to a Palm T|X at up to 115200. Service lookup, file beaming, and dial-up come next.
 
 ## License
 
