@@ -23,6 +23,9 @@
 #define STORAGE_BASE  "/data"
 #define STORAGE_INBOX STORAGE_BASE "/inbox"
 #define STORAGE_OUTBOX STORAGE_BASE "/outbox"
+// A web upload is written here, then renamed into outbox/. Removed at
+// each mount.
+#define STORAGE_UPLOAD_TEMP STORAGE_BASE "/.upload.part"
 
 // Mounts the partition, makes inbox/ and outbox/ and starts the USB drive
 // and the storage task. False if it won't mount; it isn't formatted then,
@@ -31,6 +34,12 @@
 bool storage_init(void);
 // Mounted here and not being formatted.
 bool storage_available(void);
+// Free space in KB as of the last mount or received file, UINT32_MAX if not
+// known yet. Any task.
+uint32_t storage_free_kb(void);
+// Reads the free space again, after a file was written or deleted outside
+// the storage task. Call holding the volume.
+void storage_refresh_free(void);
 // Formats the partition from the storage task, erasing everything on it.
 // Call holding the volume (storage_owned), with no Put or send under way.
 // The storage task releases that hold when it's done; if this returns false

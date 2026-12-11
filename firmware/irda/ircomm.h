@@ -65,9 +65,16 @@ typedef struct ircomm {
     uint8_t pending[3];
     uint8_t pending_len;
     uint32_t from_guest, to_guest;
+    // The PDA is asked to stop sending (ircomm_hold).
+    bool held;
     uint8_t sdu[IRCOMM_SDU_MAX];
 } ircomm;
 
+// Asks the PDA to stop sending for now, or lets it go on. Cooked: Tiny TP
+// credit is kept back, so a few more PDUs may still come. Raw has no flow
+// control of its own, so IrLAP answers RNR and nothing more comes; the whole
+// link waits, which is fine while a call has it.
+void ircomm_hold(ircomm *c, bool hold);
 // Binds Tiny TP on cooked_lsap and, unless raw_lsap is 0, 3-wire raw on
 // raw_lsap, and adds them to IAS. Returns false if an LSAP or IAS is full.
 bool ircomm_init(ircomm *c, irlmp *lmp, ias_server *ias, uint8_t cooked_lsap, uint8_t raw_lsap,

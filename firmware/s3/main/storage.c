@@ -25,6 +25,8 @@
 #include "fatname.h"
 #include "owner.h"
 #include "usbdrive.h"
+#include "uistate.h"
+#include "phonefile.h"
 
 static const char *TAG = "storage";
 
@@ -76,6 +78,10 @@ static size_t cur_len;
 static bool ending;         // put_end(true) sent its close
 static bool overflow;       // a buffer wasn't free when needed; data lost
 static atomic_bool end_lost;       // the close couldn't be queued; the Put fails
+
+// Free space in KB as of the last mount or Put, UINT32_MAX if not known.
+// Written by the storage task (and storage_init before it starts).
+static atomic_uint free_kb = UINT32_MAX;
 
 // --- File names ---
 
@@ -176,14 +182,18 @@ static void fat_unmount(void)
     mounted_fs = false;
 }
 
-// After a mount: the folders, no stale temp file, and the free space.
+// After a mount: the folders, no stale temp file, the phone book's copy
+// and the free space.
 static void after_mount(void)
 {
     mkdir(STORAGE_INBOX, 0775);
     mkdir(STORAGE_OUTBOX, 0775);
     unlink(TEMP_PATH);
+    unlink(STORAGE_UPLOAD_TEMP);
+    phonefile_reload();
     uint64_t total = 0, free_bytes = 0;
     esp_vfs_fat_info(STORAGE_BASE, &total, &free_bytes);
+    atomic_store(&free_kb, (uint32_t)(free_bytes / 1024));
     ESP_LOGI(TAG, "mounted %s, %llu KB free of %llu KB", STORAGE_BASE,
              (unsigned long long)free_bytes / 1024, (unsigned long long)total / 1024);
 }
@@ -484,6 +494,15 @@ static void storage_task(void *arg)
             int ms = (int)((esp_timer_get_time() - started) / 1000);
             ESP_LOGI(TAG, "put \"%s\" type \"%s\", %lu bytes, %s: %s (%d ms)", name, type,
                      (unsigned long)size, ok ? path : "deleted", ok ? "ok" : "failed", ms);
+            if (ok) {
+                uis_received(path + sizeof(STORAGE_INBOX));
+            } else {
+                uis_event("Receive failed");
+            }
+            uint64_t total = 0, free_bytes = 0;
+            if (esp_vfs_fat_info(STORAGE_BASE, &total, &free_bytes) == ESP_OK) {
+                atomic_store(&free_kb, (uint32_t)(free_bytes / 1024));
+            }
             atomic_store(&done_ok, ok);
             atomic_store(&done_id, m.id);
             storage_release();   // the Put's hold, from storage_put_begin
@@ -497,9 +516,12 @@ static void storage_task(void *arg)
             ESP_LOGW(TAG, "formatting storage, everything on it goes");
             if (format()) {
                 after_mount();
+                phonefile_example();
                 atomic_store(&available, true);
+                uis_event("Storage formatted");
             } else {
                 ESP_LOGE(TAG, "storage stays unavailable");
+                uis_event("Format failed");
             }
             storage_release();   // the caller's hold
             break;
@@ -654,6 +676,19 @@ bool storage_available(void)
     return atomic_load(&available);
 }
 
+uint32_t storage_free_kb(void)
+{
+    return atomic_load(&free_kb);
+}
+
+void storage_refresh_free(void)
+{
+    uint64_t total = 0, free_bytes = 0;
+    if (storage_available() && esp_vfs_fat_info(STORAGE_BASE, &total, &free_bytes) == ESP_OK) {
+        atomic_store(&free_kb, (uint32_t)(free_bytes / 1024));
+    }
+}
+
 bool storage_format(void)
 {
     if (!work_q) {
@@ -670,6 +705,7 @@ bool storage_format(void)
 
 bool storage_init(void)
 {
+    phonefile_init();
     free_q = xQueueCreate(NBUFS, sizeof(uint8_t *));
     work_q = xQueueCreate(NBUFS + 8, sizeof(msg));
     for (int i = 0; i < NBUFS; i++) {

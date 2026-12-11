@@ -64,12 +64,10 @@ static void input_task(void *arg)
 
         int cur = 0;
         pcnt_unit_get_count(pcnt, &cur);
+        // accum_count: the driver keeps counting past the limits, so the
+        // count is never cleared and nothing is lost between reads.
         int d = cur - last;
         last = cur;
-        if (abs(cur) > PCNT_LIMIT / 2) {
-            pcnt_unit_clear_count(pcnt);
-            last = 0;
-        }
         if (d) {
             raw += d;
             acc += d;
@@ -127,8 +125,13 @@ bool input_init(void)
     }
 
     // Both edges of both lines count, which gives 4 counts per full cycle.
-    pcnt_unit_config_t uc = { .low_limit = -PCNT_LIMIT, .high_limit = PCNT_LIMIT };
-    if (pcnt_new_unit(&uc, &pcnt) != ESP_OK) {
+    // The hardware counter resets at each limit and the driver adds it in
+    // (accum_count, which needs watch points on both limits).
+    pcnt_unit_config_t uc = { .low_limit = -PCNT_LIMIT, .high_limit = PCNT_LIMIT,
+                              .flags.accum_count = 1 };
+    if (pcnt_new_unit(&uc, &pcnt) != ESP_OK ||
+        pcnt_unit_add_watch_point(pcnt, PCNT_LIMIT) != ESP_OK ||
+        pcnt_unit_add_watch_point(pcnt, -PCNT_LIMIT) != ESP_OK) {
         return false;
     }
     pcnt_glitch_filter_config_t fc = { .max_glitch_ns = 10000 };
@@ -166,6 +169,11 @@ bool input_init(void)
 bool input_get(input_event *ev, TickType_t timeout)
 {
     return xQueueReceive(ev_q, ev, timeout) == pdTRUE;
+}
+
+void input_flush(void)
+{
+    xQueueReset(ev_q);
 }
 
 void input_get_state(input_state *st)

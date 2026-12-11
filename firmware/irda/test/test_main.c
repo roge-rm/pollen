@@ -20,6 +20,10 @@ int main(void)
     test_dialup();
     test_bytering();
     test_cmdargs();
+    test_uimodel();
+    test_phonebook();
+    test_telnet();
+    test_webform();
     printf("%d checks, %d failed\n", check_count, check_failures);
     return check_failures ? 1 : 0;
 }

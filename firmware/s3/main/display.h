@@ -21,6 +21,10 @@ void display_clear(void);
 void display_text(int col, int row, const char *s);
 // Swaps the pixels of a whole row, to highlight it.
 void display_invert_row(int row);
+// Panel on or off (the framebuffer is kept). Off saves power.
+void display_power(bool on);
+// SSD1306 contrast, 0 to 255.
+void display_contrast(uint8_t level);
 // Sends the framebuffer to the panel. Blocks for about 25 ms.
 void display_flush(void);
 

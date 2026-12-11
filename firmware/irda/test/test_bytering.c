@@ -33,11 +33,14 @@ void test_bytering(void)
     for (int i = 0; i < 20; i++) {
         data[i] = (uint8_t)(i + 1);
     }
+    CHECK_EQ(bytering_room(&r), 16);
     CHECK(bytering_put(&r, data, 10));
     CHECK(!bytering_put(&r, data, 7));
     CHECK_EQ(bytering_used(&r), 10);
+    CHECK_EQ(bytering_room(&r), 6);
     CHECK(bytering_put(&r, data + 10, 6));
     CHECK_EQ(bytering_used(&r), 16);
+    CHECK_EQ(bytering_room(&r), 0);
     CHECK(!bytering_put(&r, data, 1));
     CHECK(bytering_put(&r, data, 0));
 

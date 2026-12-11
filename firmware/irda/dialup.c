@@ -58,13 +58,19 @@ static void start_ppp(dialup *d, bool skipped)
 static void line_down(dialup *d)
 {
     bool was_ppp = d->ppp_up;
+    bool was_data = d->data_owed;
     d->ppp_up = false;
+    d->data_owed = false;
+    d->data_call = false;
     d->phase = DIALUP_IDLE;
     d->login_stage = 0;
     d->out_len = 0;
     event(d, DIALUP_EV_HANGUP, 0, NULL);
     if (was_ppp && d->ops->ppp_stop) {
         d->ops->ppp_stop(d->user);
+    }
+    if (was_data && d->ops->data_stop) {
+        d->ops->data_stop(d->user);
     }
 }
 
@@ -114,6 +120,8 @@ static void line_rx(dialup *d, const uint8_t *data, size_t n, uint32_t now)
         }
         if (d->phase == DIALUP_PPP) {
             d->ops->ppp_rx(d->user, data + i, n - i);
+        } else if (d->phase == DIALUP_DATA && d->ops->data_rx) {
+            d->ops->data_rx(d->user, data + i, n - i);
         }
         return;
     }
@@ -126,6 +134,11 @@ static void line_answer(void *user, uint32_t now)
     d->out_len = 0;
     d->typed_len = 0;
     d->login_stage = 0;
+    if (d->data_call) {
+        d->phase = DIALUP_DATA;
+        event(d, DIALUP_EV_DATA, 0, NULL);
+        return;
+    }
     if (d->no_prompt) {
         start_ppp(d, false);
         return;
@@ -173,6 +186,31 @@ static void line_service(void *user, uint32_t now)
     }
 }
 
+static modem_result line_dial(void *user, const char *number)
+{
+    dialup *d = user;
+    d->data_call = false;
+    if (!d->ops->dial || !d->ops->dial(d->user, number)) {
+        return MODEM_CONNECT;
+    }
+    d->held = true;
+    d->data_owed = true;
+    return MODEM_WAIT;
+}
+
+static void line_dial_abort(void *user)
+{
+    dialup *d = user;
+    d->held = false;
+    d->data_call = false;
+    if (d->data_owed) {
+        d->data_owed = false;
+        if (d->ops->data_stop) {
+            d->ops->data_stop(d->user);
+        }
+    }
+}
+
 static void modem_command(void *user, const char *line)
 {
     event(user, DIALUP_EV_COMMAND, 0, line);
@@ -190,6 +228,8 @@ static const modem_ops line_ops = {
     .to_modem = line_to_modem,
     .carrier = line_carrier,
     .service = line_service,
+    .dial_text = line_dial,
+    .dial_abort = line_dial_abort,
     .command = modem_command,
     .result = modem_result_hook,
 };
@@ -322,6 +362,8 @@ bool dialup_init(dialup *d, irlmp *lmp, ias_server *ias, uint8_t cooked_lsap, ui
 
 void dialup_poll(dialup *d)
 {
+    bool full = d->phase == DIALUP_DATA && d->ops->data_full && d->ops->data_full(d->user);
+    ircomm_hold(&d->comm, full);
     if (d->direct) {
         if (d->phase == DIALUP_DOWN) {
             end_direct(d);
@@ -331,9 +373,27 @@ void dialup_poll(dialup *d)
     modem_service(&d->mdm, now_ms(d));
 }
 
+void dialup_dial_done(dialup *d, modem_result r, bool data)
+{
+    if (!d->held) {
+        return;
+    }
+    d->held = false;
+    d->data_call = r == MODEM_CONNECT && data;
+    if (!d->data_call) {
+        d->data_owed = false;
+    }
+    modem_dial_done(&d->mdm, r, now_ms(d));
+}
+
+static bool carrying(const dialup *d)
+{
+    return d->phase == DIALUP_PPP || d->phase == DIALUP_DATA;
+}
+
 size_t dialup_send(dialup *d, const uint8_t *data, size_t n)
 {
-    if (d->phase != DIALUP_PPP) {
+    if (!carrying(d)) {
         return 0;
     }
     size_t room = DIALUP_OUT_BUF - d->out_len;
@@ -346,12 +406,12 @@ size_t dialup_send(dialup *d, const uint8_t *data, size_t n)
 
 size_t dialup_send_room(const dialup *d)
 {
-    return d->phase == DIALUP_PPP ? DIALUP_OUT_BUF - d->out_len : 0;
+    return carrying(d) ? DIALUP_OUT_BUF - d->out_len : 0;
 }
 
 void dialup_hang_up(dialup *d)
 {
-    if (d->phase == DIALUP_LOGIN || d->phase == DIALUP_PPP) {
+    if (d->phase == DIALUP_LOGIN || carrying(d)) {
         d->phase = DIALUP_DOWN;
         d->out_len = 0;
     }

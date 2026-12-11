@@ -24,6 +24,7 @@ const char *modem_result_text(modem_result r)
     case MODEM_NO_DIALTONE: return "NO DIALTONE";
     case MODEM_BUSY: return "BUSY";
     case MODEM_NO_ANSWER: return "NO ANSWER";
+    case MODEM_WAIT: break;
     }
     return "ERROR";
 }
@@ -118,9 +119,23 @@ static void info(modem *m, const char *body)
     put_text(m, text);
 }
 
+// A held dial that won't connect now: the owner is told.
+static void drop_held(modem *m)
+{
+    bool held = m->dial_held;
+    m->dial_wait = false;
+    m->dial_held = false;
+    if (held && m->ops->dial_abort) {
+        m->ops->dial_abort(m->user);
+    }
+}
+
 // Back to command mode on hook, with NO CARRIER if report is set.
 static void end_call(modem *m, bool report)
 {
+    if (m->state == MODEM_DIALLING) {
+        drop_held(m);
+    }
     if (m->state == MODEM_ONLINE || m->state == MODEM_ONLINE_COMMAND) {
         m->ops->hang_up(m->user);
     }
@@ -140,6 +155,7 @@ static void connect_call(modem *m, uint32_t now)
     m->holding = false;
     m->last_byte = now;
     m->escapes = 0;
+    m->dial_held = false;
     m->ops->answer(m->user, now);
     respond(m, MODEM_CONNECT);
 }
@@ -155,7 +171,8 @@ static void dial(modem *m, const char *text, uint32_t now)
         start++;
     }
     const char *num;
-    if (toupper((unsigned char)*start) == 'L') {
+    // DL alone redials; an L that starts a host name doesn't.
+    if (toupper((unsigned char)*start) == 'L' && start[1 + strspn(start + 1, " ")] == 0) {
         num = m->last_number;
     } else {
         snprintf(m->last_number, sizeof(m->last_number), "%s", text);
@@ -192,9 +209,35 @@ static void dial(modem *m, const char *text, uint32_t now)
     }
     digits[nd] = 0;
 
-    modem_result result = m->ops->route ? m->ops->route(m->user, digits) : MODEM_CONNECT;
-    if (nd == 0 && !m->dial_stay) {
-        result = MODEM_NO_CARRIER;
+    // The number as typed, up to any ';', for dial_text.
+    modem_result asked = MODEM_CONNECT;
+    if (m->ops->dial_text && !m->dial_stay) {
+        char typed[MODEM_COMMAND_MAX + 1];
+        const char *p = num + strspn(num, " ");
+        size_t n = strcspn(p, ";");
+        while (n && p[n - 1] == ' ') {
+            n--;
+        }
+        memcpy(typed, p, n);
+        typed[n] = 0;
+        asked = m->ops->dial_text(m->user, typed);
+    }
+    if (asked == MODEM_WAIT) {
+        m->dial_wait = true;
+        m->dial_held = true;
+        m->dial_end = now + m->options.handshake_ms;
+        m->dial_timeout = now + (m->s[7] ? m->s[7] : 1) * 1000u;
+        m->dial_result = MODEM_NO_CARRIER;
+        m->holding = false;
+        m->state = MODEM_DIALLING;
+        return;
+    }
+    modem_result result = asked;
+    if (asked == MODEM_CONNECT) {
+        result = m->ops->route ? m->ops->route(m->user, digits) : MODEM_CONNECT;
+        if (nd == 0 && !m->dial_stay) {
+            result = MODEM_NO_CARRIER;
+        }
     }
     // X0 and X1 dial blind and can't tell busy from no answer; X2 and up hear
     // the dial tone, X3 and up the busy tone.
@@ -486,6 +529,9 @@ void modem_set_power(modem *m, bool on, uint32_t now)
     if (m->state == MODEM_ONLINE || m->state == MODEM_ONLINE_COMMAND) {
         m->ops->hang_up(m->user);
     }
+    if (m->state == MODEM_DIALLING) {
+        drop_held(m);
+    }
     reset(m);
     m->state = on ? MODEM_COMMAND : MODEM_OFF;
     m->holding = false;
@@ -567,6 +613,14 @@ void modem_service(modem *m, uint32_t now)
 {
     switch (m->state) {
     case MODEM_DIALLING:
+        if (m->dial_wait) {
+            if (reached(now, m->dial_timeout)) {
+                drop_held(m);
+                m->state = MODEM_COMMAND;
+                respond(m, MODEM_NO_CARRIER);
+            }
+            break;
+        }
         if (!reached(now, m->dial_end)) {
             break;
         }
@@ -611,6 +665,37 @@ void modem_service(modem *m, uint32_t now)
     default:
         break;
     }
+}
+
+// The X setting's limits on what can be told apart, as for a dial.
+static modem_result heard(const modem *m, modem_result r)
+{
+    if (r == MODEM_NO_DIALTONE && (m->x == 0 || m->x == 1 || m->x == 3)) {
+        return MODEM_NO_CARRIER;
+    }
+    if (r == MODEM_BUSY && m->x < 3) {
+        return MODEM_NO_CARRIER;
+    }
+    if (r == MODEM_NO_ANSWER && m->x == 0) {
+        return MODEM_NO_CARRIER;
+    }
+    return r;
+}
+
+void modem_dial_done(modem *m, modem_result r, uint32_t now)
+{
+    if (m->state != MODEM_DIALLING || !m->dial_wait) {
+        return;
+    }
+    m->dial_wait = false;
+    if (r == MODEM_CONNECT) {
+        m->dial_result = MODEM_CONNECT;
+        return;
+    }
+    // Not connecting: the owner already knows, so no dial_abort.
+    m->dial_held = false;
+    m->dial_result = r == MODEM_WAIT || r == MODEM_OK ? MODEM_NO_CARRIER : heard(m, r);
+    m->dial_end = now;
 }
 
 bool modem_off_hook(const modem *m)

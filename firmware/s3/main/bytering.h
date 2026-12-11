@@ -23,6 +23,8 @@ void bytering_init(bytering *r, uint8_t *buf, uint32_t size);
 bool bytering_put(bytering *r, const uint8_t *data, size_t n);
 // Producer: the write position, for bytering_skip_to.
 uint32_t bytering_head(const bytering *r);
+// Producer: bytes that would fit now.
+size_t bytering_room(const bytering *r);
 
 // Consumer: bytes waiting.
 size_t bytering_used(const bytering *r);

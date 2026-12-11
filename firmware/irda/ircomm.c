@@ -231,6 +231,19 @@ static const irlmp_lsap_ops raw_ops = {
     .pump = raw_pump,
 };
 
+void ircomm_hold(ircomm *c, bool hold)
+{
+    if (hold == c->held) {
+        return;
+    }
+    c->held = hold;
+    tinytp_hold_credit(&c->tp, hold);
+    if (c->raw_lsap) {
+        // Set for raw, and always cleared, whatever the mode is by now.
+        irlap_set_local_busy(c->lmp->lap, hold && c->mode == IRCOMM_RAW);
+    }
+}
+
 bool ircomm_init(ircomm *c, irlmp *lmp, ias_server *ias, uint8_t cooked_lsap, uint8_t raw_lsap,
                  const ircomm_port_ops *port, void *user)
 {

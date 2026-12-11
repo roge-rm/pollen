@@ -46,5 +46,7 @@ bool input_init(void);
 // Next event, false on timeout.
 bool input_get(input_event *ev, TickType_t timeout);
 void input_get_state(input_state *st);
+// Drops the events waiting, e.g. those pressed while the screen was blocked.
+void input_flush(void);
 
 #endif

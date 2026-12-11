@@ -38,5 +38,9 @@ void test_modem(void);
 void test_dialup(void);
 void test_bytering(void);
 void test_cmdargs(void);
+void test_uimodel(void);
+void test_phonebook(void);
+void test_telnet(void);
+void test_webform(void);
 
 #endif

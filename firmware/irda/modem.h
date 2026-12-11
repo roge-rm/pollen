@@ -23,6 +23,9 @@ typedef enum modem_result {
     MODEM_NO_DIALTONE = 6,
     MODEM_BUSY = 7,
     MODEM_NO_ANSWER = 8,
+    // Not a result code: dial_text's answer to keep ringing until
+    // modem_dial_done.
+    MODEM_WAIT = 100,
 } modem_result;
 
 typedef enum modem_state {
@@ -58,6 +61,15 @@ typedef struct modem_ops {
     // MODEM_CONNECT to connect, or the result to give instead (BUSY,
     // NO ANSWER, NO DIALTONE, NO CARRIER). Unset connects every number.
     modem_result (*route)(void *user, const char *digits);
+    // Optional, asked before route: the dial string as typed after D, up to
+    // any ';', with spaces around it trimmed (the last number for DL). Return
+    // MODEM_CONNECT to go on to route, a result to give instead, or
+    // MODEM_WAIT to keep ringing until modem_dial_done (S7 seconds at most).
+    modem_result (*dial_text)(void *user, const char *number);
+    // A dial held with MODEM_WAIT was given up before it connected: by the
+    // PDA (a key, DTR, power) or S7 running out. Not after modem_dial_done
+    // gave a result other than CONNECT.
+    void (*dial_abort)(void *user);
     // Each command line run, without its "AT", and each result code given
     // (also those Q1 hides).
     void (*command)(void *user, const char *line);
@@ -96,6 +108,10 @@ typedef struct modem {
     uint32_t dial_end;
     modem_result dial_result;
     bool dial_stay;
+    // dial_text held this dial: waiting for modem_dial_done, and until the
+    // call connects or ends.
+    bool dial_wait, dial_held;
+    uint32_t dial_timeout;
 
     // Escape: the time of the last PDA byte online, how many escape
     // characters have come in a row each within the guard time, and when
@@ -119,6 +135,10 @@ void modem_write(modem *m, const uint8_t *data, size_t n, uint32_t now);
 size_t modem_read(modem *m, uint8_t *data, size_t max);
 size_t modem_available(const modem *m);
 void modem_service(modem *m, uint32_t now);
+// Settles a dial held with MODEM_WAIT: MODEM_CONNECT connects (after the
+// handshake time from the dial at the earliest), anything else is given as
+// the result. Ignored if no dial is waiting.
+void modem_dial_done(modem *m, modem_result r, uint32_t now);
 
 // Off hook: dialling, in a call or holding the line after a dial ending in ';'.
 bool modem_off_hook(const modem *m);

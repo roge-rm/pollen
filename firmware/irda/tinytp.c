@@ -104,7 +104,7 @@ static void flush(tinytp *t)
         if (more) {
             seg = max;
         }
-        uint8_t give = (uint8_t)min_u(t->free_credit, CREDIT_MASK);
+        uint8_t give = t->hold ? 0 : (uint8_t)min_u(t->free_credit, CREDIT_MASK);
         uint8_t head = (uint8_t)((more ? FLAG_BIT : 0) | give);
         if (!irlmp_data_request(t->lmp, t->lsap, &head, 1, t->txbuf + 2 + t->tx_off, seg)) {
             break;
@@ -121,7 +121,7 @@ static void flush(tinytp *t)
     }
     // With nothing to carry it, freed credit goes in a dataless PDU once the
     // peer runs low.
-    if (t->free_credit && t->remote_credit <= TINYTP_INITIAL_CREDIT / 2 && !t->closing
+    if (t->free_credit && !t->hold && t->remote_credit <= TINYTP_INITIAL_CREDIT / 2 && !t->closing
         && irlmp_tx_room(t->lmp) > 1) {
         uint8_t give = (uint8_t)min_u(t->free_credit, CREDIT_MASK);
         if (irlmp_data_request(t->lmp, t->lsap, NULL, 0, &give, 1)) {
@@ -312,6 +312,11 @@ void tinytp_disconnect_request(tinytp *t, uint8_t reason)
     t->closing = true;
     t->close_reason = reason;
     flush(t);
+}
+
+void tinytp_hold_credit(tinytp *t, bool hold)
+{
+    t->hold = hold;
 }
 
 void tinytp_abort(tinytp *t, uint8_t reason)

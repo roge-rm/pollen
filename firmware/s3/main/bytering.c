@@ -32,6 +32,11 @@ uint32_t bytering_head(const bytering *r)
     return r->head;
 }
 
+size_t bytering_room(const bytering *r)
+{
+    return r->size - (r->head - __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE));
+}
+
 size_t bytering_used(const bytering *r)
 {
     return __atomic_load_n(&r->head, __ATOMIC_ACQUIRE) - r->tail;

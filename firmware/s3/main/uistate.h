@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// What the screen shows about IrDA, kept apart from the IrDA stack.
+//
+// Threading: the irda task and the storage task write it with the uis_*
+// setters, the UI task reads a copy with uis_get. Every call takes a
+// spinlock for a short copy only, so the irda task never waits more than a
+// few microseconds. Nothing here calls into the stack or blocks.
+#ifndef UISTATE_H
+#define UISTATE_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "irlap.h"
+
+#define UIS_NAME_MAX 48
+#define UIS_TEXT_MAX 40
+
+typedef struct {
+    // IrLAP link, either side.
+    bool linked;
+    char peer[IRLAP_MAX_NICKNAME + 1];   // nickname, "" if not known
+    uint32_t baud;
+
+    // A send (beam.h), from the console or the screen. Sends the screen
+    // queued have an id (control.h); the console's are 0.
+    bool beaming;
+    uint32_t beam_id;                    // the send under way, or the last one
+    uint32_t beam_starts;                // counts sends started
+    uint8_t beam_stage;                  // beam_stage
+    char beam_name[UIS_NAME_MAX];
+    uint32_t beam_done, beam_total;
+    uint32_t beam_done_id;               // the last send with an id that ended
+    bool beam_ok;                        // ...how it went
+    char beam_result[UIS_TEXT_MAX];      // ..."Sent" or why it failed
+
+    // A call on the dial-up line, from CONNECT (or the direct link) to hang up.
+    bool call_active;
+
+    // A Put coming in.
+    bool receiving;
+    char recv_name[UIS_NAME_MAX];
+    uint32_t recv_bytes;
+
+    // The last thing that happened, e.g. "Got memo.txt".
+    char last[UIS_TEXT_MAX];
+    uint32_t last_seq;
+
+    // Counts files saved to the inbox.
+    uint32_t recv_seq;
+
+    // Counts incoming beams and calls, to wake the screen.
+    uint32_t wake_seq;
+
+    // SIR decoder counts, updated about once a second.
+    uint32_t frames_good, frames_bad_fcs, frames_overrun, frames_aborted;
+} uistate;
+
+void uis_get(uistate *out);
+
+// Irda task.
+void uis_link_up(const char *peer, uint32_t baud);
+void uis_baud(uint32_t baud);
+void uis_link_down(void);
+void uis_beam_start(uint32_t id, const char *name, uint32_t total);
+void uis_beam_stage(uint8_t stage);
+void uis_beam_progress(uint32_t done, uint32_t total);
+// Ends a send: result is "Sent" or why it failed, for the screen.
+void uis_beam_done(bool ok, const char *result);
+// A send that never started, with another possibly under way. Only the
+// screen's own (id not 0) are kept.
+void uis_beam_refused(uint32_t id, const char *result);
+void uis_call(bool active);
+void uis_receive_begin(const char *name);
+void uis_receive_bytes(uint32_t n);
+void uis_receive_end(void);
+void uis_frames(uint32_t good, uint32_t bad_fcs, uint32_t overrun, uint32_t aborted);
+// An incoming beam or call.
+void uis_wake(void);
+
+// Storage task: a file saved to the inbox, also the last event.
+void uis_received(const char *name);
+
+// Any task.
+void uis_event(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+#endif

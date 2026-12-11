@@ -53,6 +53,9 @@ typedef struct tinytp {
     // Credit the peer gave us, credit we gave it and haven't seen used, and
     // credit freed since.
     unsigned send_credit, remote_credit, free_credit;
+    // Freed credit is kept back, so the peer stops once it has used what
+    // it has (tinytp_hold_credit).
+    bool hold;
     // The peer's MaxSduSize, 0 if it gave none (then no segmenting).
     uint32_t peer_max_sdu;
     // SDUs waiting, each a 2-byte length then its bytes; tx_off of the first
@@ -91,6 +94,10 @@ size_t tinytp_queued(const tinytp *t);
 bool tinytp_connected(const tinytp *t);
 // Sends what's queued, then disconnects. Nothing more can be sent meanwhile.
 void tinytp_disconnect_request(tinytp *t, uint8_t reason);
+// While held, no credit goes back to the peer: it can still send what it
+// has credit for (up to TINYTP_INITIAL_CREDIT PDUs), then waits. Released,
+// the credit freed meanwhile goes in the next PDU or a credit update.
+void tinytp_hold_credit(tinytp *t, bool hold);
 // Disconnects now and drops what's queued.
 void tinytp_abort(tinytp *t, uint8_t reason);
 

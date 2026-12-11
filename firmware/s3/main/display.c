@@ -167,6 +167,22 @@ void display_invert_row(int row)
     }
 }
 
+void display_power(bool on)
+{
+    uint8_t c = on ? 0xAF : 0xAE;
+    if (addr && cmd(&c, 1) != ESP_OK) {
+        ESP_LOGW(TAG, "write failed");
+    }
+}
+
+void display_contrast(uint8_t level)
+{
+    uint8_t c[2] = { 0x81, level };
+    if (addr && cmd(c, 2) != ESP_OK) {
+        ESP_LOGW(TAG, "write failed");
+    }
+}
+
 void display_flush(void)
 {
     if (!addr) {

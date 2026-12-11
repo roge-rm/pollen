@@ -5,7 +5,8 @@
 // /data/inbox through the storage task. IrCOMM on LSAP 3 (3-wire raw on 4)
 // answers as an IR modem or a direct link (dialup.h), and once the call is up
 // the line carries PPP to lwIP, out to the internet over Wi-Fi with NAPT
-// (pppserver.h, wifi.h). A serial console on UART0 lists the files and sends
+// (pppserver.h, wifi.h), or to a BBS from the phone book over Telnet
+// (bbs.h, phonebook.h). A serial console on UART0 lists the files and sends
 // one to a PDA (beam.h), as IrLAP primary for the length of the send, and
 // sets up Wi-Fi. The storage partition is also a USB drive; storage.h says
 // who has it when.
@@ -45,8 +46,15 @@
 #include "fatname.h"
 #include "cmdargs.h"
 #include "pppserver.h"
+#include "bbs.h"
+#include "phonebook.h"
+#include "phonefile.h"
 #include "wifi.h"
-#include "uitest.h"
+#include "ui.h"
+#include "uistate.h"
+#include "control.h"
+#include "web.h"
+#include "webform.h"
 
 #define PIN_IR_TX  4   // to the Click's RX (MCP2122 TX input)
 #define PIN_IR_RX  5   // from the Click's TX (MCP2122 RX output)
@@ -80,7 +88,7 @@ static beam bm;
 #define LSAP_IRCOMM_RAW 0x04
 static QueueHandle_t uart_q;
 static QueueHandle_t log_q;
-static QueueHandle_t cmd_q;   // console to irda task
+static QueueHandle_t cmd_q;   // console and screen to irda task
 static uint32_t cur_baud;
 
 // Log records go to a low priority task so printing never holds up a reply.
@@ -205,6 +213,9 @@ static void log_task(void *arg)
                 break;
             case DIALUP_EV_HANGUP:
                 ESP_LOGI(TAG, "line: hang up");
+                break;
+            case DIALUP_EV_DATA:
+                ESP_LOGI(TAG, "line: BBS call");
                 break;
             }
             break;
@@ -359,6 +370,7 @@ static void ir_set_baud(void *user, uint32_t baud)
     ESP_ERROR_CHECK(ledc_set_freq(LEDC_LOW_SPEED_MODE, LEDC_TIMER_0, clock_request_hz(baud)));
     ESP_ERROR_CHECK(uart_set_baudrate(IR_UART, baud));
     cur_baud = baud;
+    uis_baud(baud);
     uint32_t hz = ledc_get_freq(LEDC_LOW_SPEED_MODE, LEDC_TIMER_0);
     log_ev e = {.kind = EV_BAUD, .v1 = baud, .v2 = hz};
     post(&e);
@@ -367,8 +379,12 @@ static void ir_set_baud(void *user, uint32_t baud)
     }
 }
 
+// The last device that discovered us, for its nickname when it connects.
+static irlap_device last_seen;
+
 static void on_discovery(void *user, const irlap_device *dev)
 {
+    last_seen = *dev;
     log_ev e = {.kind = EV_DISCOVERY, .v1 = dev->addr, .n = dev->hint_len};
     memcpy(e.data, dev->hints, dev->hint_len);
     memcpy(e.nick, dev->nickname, sizeof(e.nick));
@@ -396,6 +412,9 @@ static void on_connect(void *user, uint32_t peer, uint32_t baud)
 {
     log_ev e = {.kind = EV_CONNECT, .v1 = peer, .v2 = baud};
     post(&e);
+    const char *nick = beam_busy(&bm) ? bm.dev.nickname
+                       : last_seen.addr == peer ? last_seen.nickname : "";
+    uis_link_up(nick, baud);
     irlmp_link_up(&lmp);
     beam_link_up(&bm);
 }
@@ -412,6 +431,7 @@ static void on_disconnect(void *user, irlap_reason reason)
 {
     log_ev e = {.kind = EV_DISCONNECT, .v1 = reason};
     post(&e);
+    uis_link_down();
     irlmp_link_down(&lmp);
     beam_link_down(&bm, reason);
 }
@@ -487,6 +507,15 @@ static void dial_event(void *user, dialup_event ev, int code, const char *text)
     log_ev e = {.kind = EV_DIALUP, .v1 = ev, .v2 = (uint32_t)code};
     snprintf(e.text, sizeof(e.text), "%s", text ? text : "");
     post(&e);
+    if (ev == DIALUP_EV_OPEN) {
+        uis_wake();
+    } else if (ev == DIALUP_EV_PPP) {
+        uis_event("Call up");
+    } else if (ev == DIALUP_EV_DATA) {
+        uis_event("BBS call up");
+    } else if (ev == DIALUP_EV_HANGUP) {
+        uis_event("Call ended");
+    }
 }
 
 static const dialup_ops dial_ops = {
@@ -495,6 +524,10 @@ static const dialup_ops dial_ops = {
     .ppp_rx = dial_ppp_rx,
     .ppp_stop = dial_ppp_stop,
     .event = dial_event,
+    .dial = bbs_dial,
+    .data_rx = bbs_rx,
+    .data_stop = bbs_stop,
+    .data_full = bbs_data_full,
 };
 
 // --- OBEX server on Tiny TP. Each Tiny TP connect is a fresh OBEX stream. ---
@@ -525,22 +558,31 @@ static int obex_put_begin(void *user, const char *name, const char *type, int64_
     log_ev e = {.kind = EV_PUT_BEGIN, .v1 = (uint32_t)r, .v2 = (uint32_t)length};
     snprintf(e.text, sizeof(e.text), "%s", name);
     post(&e);
+    if (r == 0) {
+        uis_receive_begin(name);
+        uis_wake();
+    } else {
+        uis_event("Refused %s", name);
+    }
     return r;
 }
 
 static void obex_put_data(void *user, const uint8_t *data, size_t n)
 {
     storage_put_data(data, n);
+    uis_receive_bytes(n);
 }
 
 static void obex_put_end(void *user, bool ok)
 {
     storage_put_end(ok);
+    uis_receive_end();
 }
 
 static void obex_put_abandon(void *user)
 {
     storage_put_abandon();
+    uis_receive_end();
 }
 
 static int obex_put_ready(void *user)
@@ -565,6 +607,7 @@ static bool obex_tp_connect(void *user, const uint8_t *data, size_t n, uint8_t *
     tp_connect(user, data, n, reply, reply_len);
     obex_reset(&obex_srv);
     storage_put_abandon();
+    uis_receive_end();
     return true;
 }
 
@@ -578,6 +621,7 @@ static void obex_tp_disconnect(void *user, uint8_t reason)
     tp_disconnect(user, reason);
     obex_reset(&obex_srv);
     storage_put_abandon();
+    uis_receive_end();
 }
 
 // After each PDU and each poll: sends a Put reply held for storage room.
@@ -595,13 +639,14 @@ static const tinytp_ops obex_tp_ops = {
 
 // --- Sending a file: the beam driver on the irda task ---
 
-enum { CMD_SEND, CMD_CANCEL, CMD_FORMAT };
+enum { CMD_SEND, CMD_CANCEL, CMD_FORMAT, CMD_HANGUP };
 
 // CMD_SEND and CMD_FORMAT come holding the volume (storage_acquire); the
 // irda task releases it when it's done with the command.
 typedef struct {
     uint8_t kind;
     uint32_t addr;          // 0 for the first device found
+    uint32_t id;            // CMD_SEND, CMD_CANCEL: the screen's send id, 0 from the console
     uint32_t size;
     char path[160];
 } send_cmd;
@@ -613,6 +658,7 @@ typedef struct {
 // needs the link we're using.
 static FILE *send_fp;
 static bool send_hold;      // the console's hold on the volume, for the send
+static uint32_t send_id;    // the send under way's id (send_cmd)
 static long send_pos;
 static uint32_t send_size;
 static int64_t send_start_us, send_logged_us;
@@ -645,6 +691,14 @@ static void send_error(const char *msg, const char *arg)
     post(&e);
 }
 
+// A send that never started: logged, and short for the screen.
+static void send_refused(uint32_t id, const char *msg, const char *arg, const char *screen)
+{
+    send_error(msg, arg);
+    uis_beam_refused(id, screen);
+    uis_event("Beam failed: %s", screen);
+}
+
 static long send_read(void *user, uint32_t off, uint8_t *buf, size_t n)
 {
     if (!send_fp || (off != send_pos && fseek(send_fp, off, SEEK_SET) != 0)) {
@@ -665,11 +719,13 @@ static void send_stage(void *user, beam_stage stage, const irlap_device *dev)
     memcpy(e.nick, dev->nickname, sizeof(e.nick));
     e.nick[sizeof(e.nick) - 1] = 0;
     post(&e);
+    uis_beam_stage(stage);
 }
 
-// Logged once a second at most, and at the end.
+// Logged once a second at most, and at the end. The screen gets every one.
 static void send_progress(void *user, uint32_t done, uint32_t total)
 {
+    uis_beam_progress(done, total);
     int64_t t = esp_timer_get_time();
     if (done == total || t - send_logged_us >= 1000000) {
         send_logged_us = t;
@@ -692,6 +748,13 @@ static void send_done(void *user, beam_result result, uint8_t code)
                 .v4 = (uint32_t)((esp_timer_get_time() - send_start_us) / 1000)};
     snprintf(e.text, sizeof(e.text), "%s", send_name);
     post(&e);
+    if (result == BEAM_OK) {
+        uis_beam_done(true, "Sent");
+        uis_event("Sent %s", send_name);
+    } else {
+        uis_beam_done(false, beam_result_text(result));
+        uis_event("Beam failed: %s", beam_result_text(result));
+    }
 }
 
 static const beam_ops send_ops = {
@@ -704,18 +767,39 @@ static const beam_ops send_ops = {
 static void handle_cmd(const send_cmd *c)
 {
     if (c->kind == CMD_FORMAT) {
-        // Only with no file open on either side.
+        // Only with no file open on either side, or in the web pages.
         if (beam_busy(&bm) || irlap_connected(&ir)) {
             storage_release();
             send_error("format: busy, a send or a PDA link is under way", "");
-        } else if (!storage_format()) {
+            uis_event("Format: IR busy");
+        } else if (!web_drive_lock()) {
             storage_release();
-            send_error("format: couldn't start", "");
+            send_error("format: busy, a web page is using the drive", "");
+            uis_event("Format: web busy");
+        } else {
+            // storage_format marks the volume unavailable at once, so a page
+            // that takes the drive after the unlock finds no storage.
+            bool ok = storage_format();
+            web_drive_unlock();
+            if (!ok) {
+                storage_release();
+                send_error("format: couldn't start", "");
+                uis_event("Format failed");
+            }
+        }
+        return;
+    }
+    if (c->kind == CMD_HANGUP) {
+        if (dial.phase == DIALUP_LOGIN || dial.phase == DIALUP_PPP || dial.phase == DIALUP_DATA) {
+            dialup_hang_up(&dial);
+        } else {
+            send_error("no call to hang up", "");
         }
         return;
     }
     if (c->kind == CMD_CANCEL) {
-        if (beam_busy(&bm)) {
+        // An id only cancels that send, not one started since.
+        if (beam_busy(&bm) && (!c->id || c->id == send_id)) {
             beam_cancel(&bm);
         } else {
             send_error("nothing to cancel", "");
@@ -726,23 +810,23 @@ static void handle_cmd(const send_cmd *c)
     // started send keeps it until send_done.
     if (beam_busy(&bm)) {
         storage_release();
-        send_error("a send is already under way", "");
+        send_refused(c->id, "a send is already under way", "", "already sending");
         return;
     }
     if (irlap_connected(&ir)) {
         storage_release();
-        send_error("busy, a PDA is connected", "");
+        send_refused(c->id, "busy, a PDA is connected", "", "a PDA is connected");
         return;
     }
     if (!storage_available()) {
         storage_release();
-        send_error("storage isn't available", "");
+        send_refused(c->id, "storage isn't available", "", "no storage");
         return;
     }
     send_fp = fopen(c->path, "rb");
     if (!send_fp) {
         storage_release();
-        send_error("can't open ", c->path);
+        send_refused(c->id, "can't open ", c->path, "can't open the file");
         return;
     }
     const char *slash = strrchr(c->path, '/');
@@ -756,11 +840,16 @@ static void handle_cmd(const send_cmd *c)
     send_pos = 0;
     send_size = c->size;
     send_start_us = send_logged_us = esp_timer_get_time();
+    // Before beam_start, which may report its first stage straight away.
+    send_id = c->id;
+    uis_beam_start(c->id, send_name, c->size);
     if (!beam_start(&bm, c->addr, name, type_for(name), c->size)) {
         fclose(send_fp);
         send_fp = NULL;
         storage_release();
         send_error("busy, IrLAP isn't idle", "");
+        uis_beam_done(false, "IR busy");
+        uis_event("Beam failed: IR busy");
         return;
     }
     send_hold = true;
@@ -857,7 +946,8 @@ static void irda_task(void *arg)
 
     static uint8_t buf[1024];
     uint32_t stats_good = 0, stats_bad = 0;
-    int64_t stats_at = esp_timer_get_time();
+    int64_t stats_at = esp_timer_get_time(), frames_at = stats_at;
+    bool call_shown = false;
     uart_event_t ev;
     for (;;) {
         if (xQueueReceive(uart_q, &ev, pdMS_TO_TICKS(POLL_MS))) {
@@ -890,12 +980,24 @@ static void irda_task(void *arg)
         irlap_poll(&ir);
         // lwIP's output into the line before IrLMP pulls from it.
         pppserver_pump(&dial);
+        bbs_pump(&dial);
         irlmp_poll(&lmp);
         dialup_poll(&dial);
+        bool call = dial.phase == DIALUP_LOGIN || dial.phase == DIALUP_PPP
+            || dial.phase == DIALUP_DATA;
+        if (call != call_shown) {
+            call_shown = call;
+            uis_call(call);
+        }
         beam_poll(&bm);
 
-        // Decoder counts every 10 s when they change.
+        // Decoder counts to the screen every second, to the log every 10 s
+        // when they change.
         int64_t t = esp_timer_get_time();
+        if (t - frames_at > 1000000) {
+            frames_at = t;
+            uis_frames(ir.dec.good, ir.dec.bad_fcs, ir.dec.overrun, ir.dec.aborted);
+        }
         if (t - stats_at > 10000000) {
             stats_at = t;
             if (ir.dec.good != stats_good || ir.dec.bad_fcs != stats_bad) {
@@ -921,19 +1023,18 @@ static void irda_task(void *arg)
 //                       saves it, with quotes around words that have spaces
 //                       ("My Net") and "" for no password; wifi off forgets
 //   tz [TZ]             time zone, a POSIX TZ string, e.g. EST5EDT,M3.2.0,M11.1.0
-//   net                 PPP state and counts
+//   net                 PPP and BBS state and counts
+//   phone               the phone book; phone add NUMBER HOST[:PORT] [raw]
+//                       NAME, phone del NUMBER, phone strict on|off
 // Directory listings and stat run here; the irda task does the rest. Each
 // command that uses /data first takes the volume back from the USB host.
-
-// Up to 10 s for the host to stop writing, and the mount.
-#define TAKE_WAIT_MS 15000
 
 static bool take_volume(const char *cmd)
 {
     if (!storage_owned()) {
         printf("%s: waiting for the computer to let go of the drive\n", cmd);
     }
-    if (!storage_acquire_wait(TAKE_WAIT_MS)) {
+    if (!storage_acquire_wait(CONTROL_TAKE_MS)) {
         printf("%s: couldn't get the drive back from the computer\n", cmd);
         return false;
     }
@@ -980,6 +1081,64 @@ static bool is_addr(const char *s)
     return true;
 }
 
+// Takes the volume, checks the file and queues the send, which keeps the
+// hold until the irda task is done with it.
+static control_result queue_send(const char *path, uint32_t addr, uint32_t id, uint32_t *size)
+{
+    if (!storage_acquire_wait(CONTROL_TAKE_MS)) {
+        return CONTROL_NO_DRIVE;
+    }
+    if (!storage_available()) {
+        storage_release();
+        return CONTROL_NO_STORAGE;
+    }
+    send_cmd c = {.kind = CMD_SEND, .addr = addr, .id = id};
+    snprintf(c.path, sizeof(c.path), "%s", path);
+    struct stat st;
+    if (stat(c.path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        storage_release();
+        return CONTROL_NO_FILE;
+    }
+    c.size = (uint32_t)st.st_size;
+    *size = c.size;
+    xQueueSend(cmd_q, &c, portMAX_DELAY);
+    return CONTROL_OK;
+}
+
+control_result control_send(const char *path, uint32_t *id)
+{
+    // Only the UI task calls this, so a plain counter will do. Never 0.
+    static uint32_t next_id;
+    if (++next_id == 0) {
+        next_id = 1;
+    }
+    *id = next_id;
+    uint32_t size;
+    return queue_send(path, 0, next_id, &size);
+}
+
+void control_cancel(uint32_t id)
+{
+    send_cmd c = {.kind = CMD_CANCEL, .id = id};
+    xQueueSend(cmd_q, &c, portMAX_DELAY);
+}
+
+void control_hang_up(void)
+{
+    send_cmd c = {.kind = CMD_HANGUP};
+    xQueueSend(cmd_q, &c, portMAX_DELAY);
+}
+
+control_result control_format(void)
+{
+    if (!storage_acquire_wait(CONTROL_TAKE_MS)) {
+        return CONTROL_NO_DRIVE;
+    }
+    send_cmd c = {.kind = CMD_FORMAT};
+    xQueueSend(cmd_q, &c, portMAX_DELAY);
+    return CONTROL_OK;
+}
+
 // The path is the rest of the line, spaces and all; a last word of exactly
 // 8 hex digits is the device address instead.
 static void cmd_send(char *args)
@@ -1017,21 +1176,26 @@ static void cmd_send(char *args)
         printf("send: stay under %s\n", STORAGE_BASE);
         return;
     }
-    send_cmd c = {.kind = CMD_SEND, .addr = addr};
-    snprintf(c.path, sizeof(c.path), STORAGE_BASE "/%s", path);
-    // Held from the stat until the irda task is done with the send.
-    if (!take_volume("send")) {
-        return;
+    char full[160];
+    snprintf(full, sizeof(full), STORAGE_BASE "/%s", path);
+    if (!storage_owned()) {
+        printf("send: waiting for the computer to let go of the drive\n");
     }
-    struct stat st;
-    if (stat(c.path, &st) != 0 || !S_ISREG(st.st_mode)) {
-        storage_release();
-        printf("send: no file %s\n", c.path);
-        return;
+    uint32_t size = 0;
+    switch (queue_send(full, addr, 0, &size)) {
+    case CONTROL_OK:
+        printf("send: %s, %lu bytes\n", full, (unsigned long)size);
+        break;
+    case CONTROL_NO_DRIVE:
+        printf("send: couldn't get the drive back from the computer\n");
+        break;
+    case CONTROL_NO_STORAGE:
+        printf("send: storage isn't available\n");
+        break;
+    case CONTROL_NO_FILE:
+        printf("send: no file %s\n", full);
+        break;
     }
-    c.size = (uint32_t)st.st_size;
-    printf("send: %s, %lu bytes\n", c.path, (unsigned long)c.size);
-    xQueueSend(cmd_q, &c, portMAX_DELAY);
 }
 
 // wifi, wifi off, or wifi SSID PASSWORD with "" around words with spaces.
@@ -1094,10 +1258,115 @@ static void cmd_net(void)
     printf("net: this call in %lu bytes, out %lu bytes; ring drops %lu, rx drops %lu, %lu calls\n",
            (unsigned long)st.bytes_in, (unsigned long)st.bytes_out, (unsigned long)st.ring_drops,
            (unsigned long)st.rx_drops, (unsigned long)st.calls);
+    bbs_state bs;
+    bbs_status(&bs);
+    printf("net: BBS %s%s, in %lu bytes, out %lu bytes; drops %lu, %lu calls\n",
+           bs.connected ? "up, " : "none", bs.name, (unsigned long)bs.bytes_in,
+           (unsigned long)bs.bytes_out, (unsigned long)bs.drops, (unsigned long)bs.calls);
     printf("net: free heap %u bytes internal (lowest %u), %u PSRAM\n",
            (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
            (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
            (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+}
+
+static void phone_usage(void)
+{
+    printf("usage: phone, phone add NUMBER HOST[:PORT] [raw] NAME, phone del NUMBER, "
+           "phone strict on|off\n");
+}
+
+static void phone_list(void)
+{
+    phonebook *pb = heap_caps_malloc(sizeof(phonebook), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!pb) {
+        printf("phone: out of memory\n");
+        return;
+    }
+    // Holding the drive, so the copy is the file as it is now.
+    phonefile_cached(pb);
+    if (!storage_available()) {
+        printf("phone: storage isn't available\n");
+    } else {
+        printf("phone: %d entr%s, strict %s, in %s\n", pb->count, pb->count == 1 ? "y" : "ies",
+               pb->strict ? "on" : "off", PHONEBOOK_PATH);
+    }
+    for (int i = 0; i < pb->count; i++) {
+        char line[PHONEBOOK_NUMBER + PHONEBOOK_HOST + PHONEBOOK_NAME + 16];
+        phonebook_format(&pb->e[i], line, sizeof(line));
+        printf("  %s\n", line);
+    }
+    heap_caps_free(pb);
+}
+
+static void cmd_phone(char *args)
+{
+    args += strspn(args, " \t");
+    char *rest = args + strcspn(args, " \t");
+    if (*rest) {
+        *rest++ = 0;
+        rest += strspn(rest, " \t");
+    }
+    if (!take_volume("phone")) {
+        return;
+    }
+    // The first use writes the example if there's no file.
+    if (storage_available()) {
+        phonefile_example();
+    }
+    phonefile_result r = PHONEFILE_OK;
+    int removed = 0;
+    if (!*args) {
+        phone_list();
+    } else if (strcmp(args, "add") == 0) {
+        phonebook_entry e;
+        if (!phonebook_parse_line(rest, strlen(rest), &e)) {
+            phone_usage();
+        } else {
+            char line[PHONEBOOK_NUMBER + PHONEBOOK_HOST + PHONEBOOK_NAME + 16];
+            phonebook_format(&e, line, sizeof(line));
+            r = phonefile_change(e.number, line, -1, &removed);
+            if (r == PHONEFILE_OK) {
+                printf("phone: %s %s\n", removed ? "replaced" : "added", line);
+            }
+        }
+    } else if (strcmp(args, "del") == 0 && *rest) {
+        r = phonefile_change(rest, NULL, -1, &removed);
+        if (r == PHONEFILE_OK) {
+            printf(removed ? "phone: deleted %s\n" : "phone: no entry for %s\n", rest);
+        }
+    } else if (strcmp(args, "strict") == 0 && (strcmp(rest, "on") == 0 || strcmp(rest, "off") == 0)) {
+        r = phonefile_change(NULL, NULL, strcmp(rest, "on") == 0, NULL);
+        if (r == PHONEFILE_OK) {
+            printf("phone: strict %s\n", rest);
+        }
+    } else {
+        phone_usage();
+    }
+    if (r != PHONEFILE_OK) {
+        printf("phone: %s\n", phonefile_error(r));
+    }
+    storage_release();
+}
+
+// webpass shows whether it's set, webpass off clears it, anything else
+// (spaces kept) is the new password.
+static void cmd_webpass(char *args)
+{
+    args += strspn(args, " \t");
+    size_t n = strlen(args);
+    while (n && (args[n - 1] == ' ' || args[n - 1] == '\t')) {
+        args[--n] = 0;
+    }
+    if (!n) {
+        printf("webpass: %s\n", web_pass_is_set() ? "set" : "not set, the web pages can't be used over Wi-Fi");
+    } else if (strcmp(args, "off") == 0) {
+        printf(web_pass_set(NULL) ? "webpass: off\n" : "webpass: couldn't save\n");
+    } else if (!web_pass_valid(args)) {
+        printf("webpass: %d to %d characters, letters, digits, spaces or symbols\n", WEB_PASS_MIN, WEB_PASS_MAX);
+    } else {
+        printf(web_pass_set(args) ? "webpass: set\n" : "webpass: couldn't save\n");
+    }
+    memset(args, 0, n);
 }
 
 static void run_command(char *line)
@@ -1140,27 +1409,32 @@ static void run_command(char *line)
         send_cmd c = {.kind = CMD_FORMAT};
         xQueueSend(cmd_q, &c, portMAX_DELAY);
     } else if (strcmp(line, "cancel") == 0) {
-        send_cmd c = {.kind = CMD_CANCEL};
-        xQueueSend(cmd_q, &c, portMAX_DELAY);
+        control_cancel(0);
     } else if (strcmp(line, "wifi") == 0) {
         cmd_wifi(args);
     } else if (strcmp(line, "tz") == 0) {
         cmd_tz(args);
     } else if (strcmp(line, "net") == 0) {
         cmd_net();
+    } else if (strcmp(line, "phone") == 0) {
+        cmd_phone(args);
     } else if (strcmp(line, "input") == 0) {
-        uitest_print();
+        ui_print_input();
+    } else if (strcmp(line, "webpass") == 0) {
+        cmd_webpass(args);
     } else if (*line) {
         printf("commands: ls, send PATH [ADDR], cancel, format yes, usb, wifi [SSID PASSWORD | off],"
-               " tz [TZ], net, input\n");
+               " tz [TZ], net, phone, input, webpass [PASSWORD | off]\n");
     }
 }
 
-// A wifi line with arguments may hold the password, so it isn't echoed.
+// A wifi or webpass line with arguments may hold a password, so it isn't
+// echoed.
 static bool has_secret(const char *line)
 {
     line += strspn(line, " \t");
-    return strncmp(line, "wifi", 4) == 0 && (line[4] == ' ' || line[4] == '\t');
+    size_t n = strcspn(line, " \t");
+    return line[n] && ((n == 4 && strncmp(line, "wifi", 4) == 0) || (n == 7 && strncmp(line, "webpass", 7) == 0));
 }
 
 static void console_task(void *arg)
@@ -1181,9 +1455,15 @@ static void console_task(void *arg)
                 printf("line too long\n");
             } else if (len) {
                 line[len] = 0;
-                printf("> %s\n", has_secret(line) ? "wifi ..." : line);
+                if (has_secret(line)) {
+                    printf("> %.*s ...\n", (int)strcspn(line + strspn(line, " \t"), " \t"),
+                           line + strspn(line, " \t"));
+                } else {
+                    printf("> %s\n", line);
+                }
                 run_command(line);
             }
+            memset(line, 0, sizeof(line));
             len = 0;
             too_long = false;
         } else if (ch == 8 || ch == 0x7f) {
@@ -1276,6 +1556,9 @@ void app_main(void)
     if (!pppserver_init()) {
         ESP_LOGE(TAG, "PPP server: out of memory");
     }
+    if (!bbs_init()) {
+        ESP_LOGE(TAG, "BBS calls: out of memory, every number goes to the internet");
+    }
     wifi_init();
     ESP_LOGI(TAG, "free heap %u bytes internal, %u PSRAM",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
@@ -1287,5 +1570,6 @@ void app_main(void)
     // Core 1, away from Wi-Fi and lwIP on core 0, for the IrLAP turnaround.
     xTaskCreatePinnedToCore(irda_task, "irda", 8192, NULL, 10, NULL, 1);
     xTaskCreate(console_task, "console", 6144, NULL, 3, NULL);
-    uitest_start();
+    ui_start();
+    web_start();
 }

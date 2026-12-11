@@ -47,6 +47,15 @@ static struct {
     dialup d;
     // What the PPP stand-in saw.
     int ppp_starts, ppp_stops;
+    // The owner's dial hook: whether it holds, what it was given, and the
+    // data call's bytes.
+    bool hold;
+    bool full;
+    int dials;
+    char dialled[64];
+    int data_stops;
+    uint8_t data_rx[256];
+    size_t data_rx_len;
     uint8_t ppp_rx[512];
     size_t ppp_rx_len;
     // Events, and the last of each kind.
@@ -153,9 +162,41 @@ static const dialup_ops d_ops = {
     .now_ms = d_now, .ppp_start = d_start, .ppp_rx = d_rx, .ppp_stop = d_stop, .event = d_event,
 };
 
+static bool d_dial(void *u, const char *number)
+{
+    (void)u;
+    w.dials++;
+    snprintf(w.dialled, sizeof(w.dialled), "%s", number);
+    return w.hold;
+}
+
+static void d_data_rx(void *u, const uint8_t *data, size_t n)
+{
+    (void)u;
+    if (w.data_rx_len + n <= sizeof(w.data_rx)) {
+        memcpy(w.data_rx + w.data_rx_len, data, n);
+        w.data_rx_len += n;
+    }
+}
+
+static void d_data_stop(void *u) { (void)u; w.data_stops++; }
+static bool d_data_full(void *u) { (void)u; return w.full; }
+
+static const dialup_ops d_ops_held = {
+    .now_ms = d_now, .ppp_start = d_start, .ppp_rx = d_rx, .ppp_stop = d_stop, .event = d_event,
+    .dial = d_dial, .data_rx = d_data_rx, .data_stop = d_data_stop, .data_full = d_data_full,
+};
+
 // --- World ---
 
+static void setup_with(const dialup_ops *dops);
+
 static void setup(void)
+{
+    setup_with(&d_ops);
+}
+
+static void setup_with(const dialup_ops *dops)
 {
     memset(&w, 0, sizeof(w));
     w.t = 100;
@@ -176,7 +217,7 @@ static void setup(void)
     irlap_init(&S->l, &sc, &ops, S);
     CHECK(ias_server_init(&w.ias, &S->m));
     CHECK(ias_add_string(&w.ias, "Device", "DeviceName", "Pollen"));
-    CHECK(dialup_init(&w.d, &S->m, &w.ias, COOKED, RAW, &d_ops, NULL));
+    CHECK(dialup_init(&w.d, &S->m, &w.ias, COOKED, RAW, dops, NULL));
 }
 
 // Gathers what Pollen sent the PDA on IrCOMM: serial bytes into w.text and
@@ -602,6 +643,11 @@ static void test_raw(void)
     expect_last(confirm, sizeof(confirm));
     CHECK_EQ(w.d.comm.mode, IRCOMM_RAW);
     CHECK_EQ(w.d.mdm.state, MODEM_COMMAND);
+    // Raw has no credit: holding is IrLAP RNR.
+    ircomm_hold(&w.d.comm, true);
+    CHECK(S->l.local_busy);
+    ircomm_hold(&w.d.comm, false);
+    CHECK(!S->l.local_busy);
     static const uint8_t at[] = {RAW, 0x13, 'A', 'T', '\r'};
     pda_pdu(at, sizeof(at));
     static const uint8_t reply[] = {0x13, RAW, 'A', 'T', '\r', '\r', '\n', 'O', 'K', '\r', '\n'};
@@ -616,6 +662,210 @@ static void test_raw(void)
     CHECK_EQ(w.events[DIALUP_EV_CLOSE], 1);
 }
 
+// A held dial settled as a data call (a BBS): CONNECT only once settled,
+// no prompt, bytes both ways, +++ and ATH, the far end closing.
+static void test_data_call(void)
+{
+    setup_with(&d_ops_held);
+    w.hold = true;
+    connect_link();
+    open_ircomm();
+    pda_type("ATE0\r");
+    TEXT("ATE0\r\r\nOK\r\n");
+    pda_type("ATDT555-1000\r");
+    CHECK_EQ(w.dials, 1);
+    CHECK(strcmp(w.dialled, "T555-1000") == 0);
+    // Rings for as long as it takes.
+    run(10000);
+    CHECK_EQ(w.d.mdm.state, MODEM_DIALLING);
+    TEXT("");
+    dialup_dial_done(&w.d, MODEM_CONNECT, true);
+    run(60);
+    TEXT("\r\nCONNECT 115200\r\n");
+    CHECK_EQ(w.d.phase, DIALUP_DATA);
+    CHECK_EQ(w.events[DIALUP_EV_DATA], 1);
+    CHECK_EQ(w.ppp_starts, 0);
+    CHECK_EQ(w.dce, 0xb8);
+    CHECK(!dialup_online(&w.d));
+
+    // Both ways, a 0x7e included (no PPP here).
+    pda_type("hi\x7e\r");
+    CHECK_EQ(w.data_rx_len, 4);
+    CHECK(memcmp(w.data_rx, "hi\x7e\r", 4) == 0);
+    CHECK_EQ(w.ppp_starts, 0);
+    CHECK_EQ(dialup_send_room(&w.d), DIALUP_OUT_BUF);
+    CHECK_EQ(dialup_send(&w.d, (const uint8_t *)"Welcome\r\n", 9), 9);
+    run(60);
+    TEXT("Welcome\r\n");
+
+    // The owner is full: Tiny TP credit is kept back, but what the PDA had
+    // credit for still arrives.
+    w.full = true;
+    run(20);
+    CHECK(w.d.comm.held);
+    CHECK(w.d.comm.tp.hold);
+    unsigned credit = w.d.comm.tp.remote_credit;
+    CHECK(credit >= 3);
+    pda_type("abc");
+    pda_type("def");
+    CHECK_EQ(dialup_send(&w.d, (const uint8_t *)"!", 1), 1);   // a PDU that could carry credit
+    pda_type("ghi");
+    run(100);
+    TEXT("!");
+    CHECK_EQ(w.d.comm.tp.remote_credit, credit - 3);
+    CHECK(w.d.comm.tp.free_credit >= 3);
+    CHECK_EQ(w.data_rx_len, 13);
+    CHECK(memcmp(w.data_rx + 4, "abcdefghi", 9) == 0);
+    // Room again: the credit goes back with the next PDU, or in an update
+    // once the PDA runs low.
+    w.full = false;
+    run(20);
+    CHECK(!w.d.comm.held);
+    CHECK(!w.d.comm.tp.hold);
+    CHECK_EQ(dialup_send(&w.d, (const uint8_t *)"!", 1), 1);
+    run(100);
+    TEXT("!");
+    CHECK_EQ(w.d.comm.tp.free_credit, 0);
+    CHECK(w.d.comm.tp.remote_credit > credit - 3);
+
+    // +++ and ATH: the call ends and data_stop comes.
+    run(1000);
+    pda_type("+++");
+    run(1100);
+    TEXT("\r\nOK\r\n");
+    CHECK_EQ(w.data_stops, 0);
+    pda_type("ATH\r");
+    TEXT("\r\nOK\r\n");
+    CHECK_EQ(w.data_stops, 1);
+    CHECK_EQ(w.d.phase, DIALUP_IDLE);
+    CHECK_EQ(w.events[DIALUP_EV_HANGUP], 1);
+    CHECK_EQ(dialup_send(&w.d, (const uint8_t *)"x", 1), 0);
+    // A late settle is ignored.
+    dialup_dial_done(&w.d, MODEM_CONNECT, true);
+    run(100);
+    CHECK_EQ(w.d.mdm.state, MODEM_COMMAND);
+
+    // The far end closes: NO CARRIER, then data_stop from the poll.
+    pda_type("ATDT bbs.example.com:23\r");
+    CHECK(strcmp(w.dialled, "T bbs.example.com:23") == 0);
+    dialup_dial_done(&w.d, MODEM_CONNECT, true);
+    // A hang-up before CONNECT is ignored, so bbs.c waits for DIALUP_DATA.
+    dialup_hang_up(&w.d);
+    CHECK(w.d.phase != DIALUP_DOWN);
+    // CONNECT waits for the handshake time from the dial.
+    run(500);
+    TEXT("");
+    run(600);
+    TEXT("\r\nCONNECT 115200\r\n");
+    dialup_hang_up(&w.d);
+    CHECK_EQ(w.data_stops, 1);   // not from inside dialup_hang_up
+    run(60);
+    TEXT("\r\nNO CARRIER\r\n");
+    CHECK_EQ(w.data_stops, 2);
+    CHECK_EQ(w.d.mdm.state, MODEM_COMMAND);
+
+    // DL redials; an L that starts a host doesn't.
+    pda_type("ATD localhost\r");
+    CHECK(strcmp(w.dialled, "localhost") == 0);
+    dialup_dial_done(&w.d, MODEM_NO_CARRIER, false);
+    run(60);
+    TEXT("\r\nNO CARRIER\r\n");
+    pda_type("ATDL\r");
+    CHECK(strcmp(w.dialled, "localhost") == 0);
+    dialup_dial_done(&w.d, MODEM_NO_CARRIER, false);
+    run(60);
+    TEXT("\r\nNO CARRIER\r\n");
+    CHECK_EQ(w.data_stops, 2);
+
+    // A data call, then the link goes: data_stop.
+    pda_type("ATDT1\r");
+    dialup_dial_done(&w.d, MODEM_CONNECT, true);
+    run(1100);
+    CHECK_EQ(w.d.phase, DIALUP_DATA);
+    irlap_disconnect_request(&P->l);
+    run(500);
+    CHECK_EQ(w.data_stops, 3);
+    CHECK_EQ(w.d.mdm.state, MODEM_OFF);
+}
+
+// Held dials that don't become data calls.
+static void test_held_dial(void)
+{
+    setup_with(&d_ops_held);
+    w.hold = true;
+    connect_link();
+    open_ircomm();
+    pda_type("ATE0\r");
+    got();
+
+    // Refused: BUSY (X4) or NO CARRIER, and no data_stop owed.
+    pda_type("ATDT5551000\r");
+    dialup_dial_done(&w.d, MODEM_BUSY, false);
+    run(60);
+    TEXT("\r\nBUSY\r\n");
+    pda_type("ATDT5551000\r");
+    dialup_dial_done(&w.d, MODEM_NO_CARRIER, false);
+    run(60);
+    TEXT("\r\nNO CARRIER\r\n");
+    CHECK_EQ(w.data_stops, 0);
+    // X0 can't hear busy.
+    pda_type("ATX0\r");
+    got();
+    pda_type("ATDT5551000\r");
+    dialup_dial_done(&w.d, MODEM_BUSY, false);
+    run(60);
+    TEXT("\r\nNO CARRIER\r\n");
+    pda_type("ATX4\r");
+    got();
+
+    // Settled as PPP: the prompt, as for any number.
+    pda_type("ATDT5551234\r");
+    dialup_dial_done(&w.d, MODEM_CONNECT, false);
+    run(1100);
+    TEXT("\r\nCONNECT 115200\r\n\r\n\r\nPollen dial-up\r\n\r\nlogin: ");
+    CHECK_EQ(w.d.phase, DIALUP_LOGIN);
+    pda_type("\x7e");
+    CHECK_EQ(w.ppp_starts, 1);
+    dialup_hang_up(&w.d);
+    run(60);
+    TEXT("\r\nNO CARRIER\r\n");
+    CHECK_EQ(w.ppp_stops, 1);
+    CHECK_EQ(w.data_stops, 0);
+
+    // Given up by a key while held: NO CARRIER and data_stop.
+    pda_type("ATDT5551000\r");
+    run(500);
+    pda_type("x");
+    TEXT("\r\nNO CARRIER\r\n");
+    CHECK_EQ(w.data_stops, 1);
+    dialup_dial_done(&w.d, MODEM_CONNECT, true);
+    run(1100);
+    CHECK_EQ(w.d.mdm.state, MODEM_COMMAND);
+    TEXT("");
+
+    // Given up after it was settled, before CONNECT: data_stop all the same.
+    pda_type("ATDT5551000\r");
+    dialup_dial_done(&w.d, MODEM_CONNECT, true);
+    pda_type("x");
+    TEXT("\r\nNO CARRIER\r\n");
+    CHECK_EQ(w.data_stops, 2);
+
+    // Nothing settles it: NO CARRIER after S7 (50 s).
+    pda_type("ATDT5551000\r");
+    run(49000);
+    CHECK_EQ(w.d.mdm.state, MODEM_DIALLING);
+    run(1100);
+    TEXT("\r\nNO CARRIER\r\n");
+    CHECK_EQ(w.data_stops, 3);
+
+    // Not held: PPP as before.
+    w.hold = false;
+    pda_type("ATDT5551234\r");
+    run(3800);
+    TEXT("\r\nCONNECT 115200\r\n\r\n\r\nPollen dial-up\r\n\r\nlogin: ");
+    CHECK_EQ(w.data_stops, 3);
+}
+
 void test_dialup(void)
 {
     test_ias();
@@ -624,4 +874,6 @@ void test_dialup(void)
     test_login();
     test_direct();
     test_raw();
+    test_data_call();
+    test_held_dial();
 }
