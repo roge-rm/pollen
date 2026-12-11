@@ -28,15 +28,18 @@
 #define STORAGE_UPLOAD_TEMP STORAGE_BASE "/.upload.part"
 
 // Mounts the partition, makes inbox/ and outbox/ and starts the USB drive
-// and the storage task. False if it won't mount; it isn't formatted then,
-// Puts are refused and storage_format can be asked for, or a computer can
-// format it over USB.
-bool storage_init(void);
+// (only if usb_device, Computer mode) and the storage task. False if it
+// won't mount; it isn't formatted then, Puts are refused and storage_format
+// can be asked for, or a computer can format it over USB. Received files go
+// to the flash drive's inbox instead when usbhost.h says so.
+bool storage_init(bool usb_device);
 // Mounted here and not being formatted.
 bool storage_available(void);
 // Free space in KB as of the last mount or received file, UINT32_MAX if not
 // known yet. Any task.
 uint32_t storage_free_kb(void);
+// The volume's size in KB as of the last mount, UINT32_MAX if not known.
+uint32_t storage_total_kb(void);
 // Reads the free space again, after a file was written or deleted outside
 // the storage task. Call holding the volume.
 void storage_refresh_free(void);

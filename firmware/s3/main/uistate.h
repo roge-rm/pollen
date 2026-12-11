@@ -14,6 +14,13 @@
 
 #define UIS_NAME_MAX 48
 #define UIS_TEXT_MAX 40
+// Devices a discovery for the screen reports.
+#define UIS_FOUND_MAX 8
+
+typedef struct {
+    uint32_t addr;
+    char nick[IRLAP_MAX_NICKNAME + 1];
+} uis_device;
 
 typedef struct {
     // IrLAP link, either side.
@@ -40,6 +47,13 @@ typedef struct {
     bool receiving;
     char recv_name[UIS_NAME_MAX];
     uint32_t recv_bytes;
+    uint32_t recv_total;                 // from its Length, 0 if not given
+
+    // A discovery the screen asked for (control_discover): what it found.
+    uint32_t found_id;                   // the last one that ended
+    bool found_busy;                     // ...didn't run: IR busy
+    uint8_t found_n;
+    uis_device found[UIS_FOUND_MAX];
 
     // The last thing that happened, e.g. "Got memo.txt".
     char last[UIS_TEXT_MAX];
@@ -50,6 +64,15 @@ typedef struct {
 
     // Counts incoming beams and calls, to wake the screen.
     uint32_t wake_seq;
+
+    // The screen, for the LED: on or off, the screensaver running and the
+    // grains it has landed, counts input, Wi-Fi scan or join from the setup
+    // screens under way.
+    bool screen_on;
+    bool saver_on;
+    uint32_t saver_landings;
+    bool wifi_setup;
+    uint32_t input_seq;
 
     // SIR decoder counts, updated about once a second.
     uint32_t frames_good, frames_bad_fcs, frames_overrun, frames_aborted;
@@ -70,12 +93,22 @@ void uis_beam_done(bool ok, const char *result);
 // screen's own (id not 0) are kept.
 void uis_beam_refused(uint32_t id, const char *result);
 void uis_call(bool active);
-void uis_receive_begin(const char *name);
+// total is the Put's Length, 0 if it gave none.
+void uis_receive_begin(const char *name, uint32_t total);
 void uis_receive_bytes(uint32_t n);
 void uis_receive_end(void);
 void uis_frames(uint32_t good, uint32_t bad_fcs, uint32_t overrun, uint32_t aborted);
 // An incoming beam or call.
 void uis_wake(void);
+// A discovery for the screen ended: n devices (up to UIS_FOUND_MAX kept),
+// or busy if it couldn't run.
+void uis_found(uint32_t id, const irlap_device *devs, int n, bool busy);
+
+// UI task.
+void uis_screen(bool on, bool saver, bool wifi_setup);
+// A grain landed on the Pollen screensaver.
+void uis_landing(void);
+void uis_input(void);
 
 // Storage task: a file saved to the inbox, also the last event.
 void uis_received(const char *name);

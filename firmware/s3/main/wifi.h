@@ -51,6 +51,8 @@ void wifi_forget(void);
 uint32_t wifi_ip(void);
 // Has an address.
 bool wifi_connected(void);
+// Signal of the network joined in dBm, 0 if none.
+int wifi_rssi(void);
 typedef enum {
     WIFI_OFF,           // no network saved
     WIFI_JOINING,       // joining, or waiting to try again

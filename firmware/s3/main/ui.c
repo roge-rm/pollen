@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// See ui.h. Controls: the encoder moves the highlight and its press picks.
-// Top left goes home (status), or back from the Wi-Fi screens, top right to
-// the outbox, bottom left to settings, bottom right cancels a beam or hangs
-// up a call after a confirm. Text entry has its own buttons (see text_input).
+// See ui.h. Controls: the encoder moves the highlight and its press picks;
+// on home it turns through the pages and the press opens the inbox (the
+// flash drive from the storage page in Flash drive mode). Top left goes
+// home, or back from the Wi-Fi, beam-to and flash drive screens (up a
+// folder on the drive), top right to the outbox (the inbox from the
+// outbox, nothing on beam-to), bottom left to settings, bottom right stops
+// a beam or hangs up a call after a confirm. On the inbox in Flash drive
+// mode the press copies the file to the drive. Text entry has its own
+// buttons (see text_input). A pop-up note takes the next input only to go
+// away.
 #include "ui.h"
 #include <dirent.h>
 #include <stdio.h>
@@ -10,6 +16,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -17,6 +24,8 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_random.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "nvs.h"
 #include "web.h"
@@ -28,16 +37,22 @@
 #include "pppserver.h"
 #include "bbs.h"
 #include "phonefile.h"
+#include "saver.h"
 #include "storage.h"
+#include "tzlist.h"
+#include "uidraw.h"
 #include "uimodel.h"
 #include "uistate.h"
+#include "led.h"
+#include "led_model.h"
 #include "wifi.h"
+#include "usbfiles.h"
+#include "usbhost.h"
 
 static const char *TAG = "ui";
 
-#define COLS DISPLAY_COLS
-#define ROWS DISPLAY_ROWS
-#define LIST_ROWS (ROWS - 1)     // row 0 is the title
+#define COLS UI_COLS
+#define LIST_ROWS UI_LIST_ROWS
 
 #define BTN_HOME     18          // top left
 #define BTN_OUTBOX   8           // top right
@@ -45,59 +60,23 @@ static const char *TAG = "ui";
 #define BTN_CANCEL   41          // bottom right
 
 #define NVS_NS "pollen"
-#define MSG_MS 3000              // a message goes after this long
+#define NOTE_MS 3000             // a pop-up note goes after this long
 
-// Screen updates: at most every FAST_MS while things change, else every second.
-#define FAST_MS 200
+// Screen updates: at most every FAST_MS while things change or move on
+// screen, else every second.
+#define FAST_MS 100
 #define SLOW_MS 1000
-
-typedef enum {
-    SCR_STATUS,
-    SCR_INBOX,
-    SCR_OUTBOX,
-    SCR_SETTINGS,
-    SCR_INFO,
-    SCR_PHONE,                   // the phone book, read only
-    SCR_BEAM,
-    SCR_CONFIRM,
-    SCR_MESSAGE,
-    SCR_WIFI,                    // scan, then the network list
-    SCR_TEXT,                    // text entry for a password or network name
-    SCR_JOIN,                    // connecting, then the address or why not
-} screen_id;
-
-typedef enum {
-    ACT_CANCEL_BEAM,
-    ACT_HANG_UP,
-    ACT_FORGET_WIFI,
-    ACT_FORMAT,
-    ACT_FORMAT_SURE,
-    ACT_DISCARD_TEXT,
-} action;
-
-typedef enum {
-    JOIN_WAIT,
-    JOIN_UP,
-    JOIN_FAILED,
-} join_state;
+// File counts for the storage page, read again this often while it shows.
+#define COUNT_MS 5000
 
 // A scan that hasn't ended by then has failed. wifi.c stops it at 15 s,
 // so this is only a backstop.
 #define SCAN_TIMEOUT_MS 20000
 
-enum {
-    SET_INBOX, SET_WIFI, SET_FORGET, SET_TZ, SET_WEBPASS, SET_PHONE, SET_TIMEOUT, SET_CONTRAST, SET_FORMAT, SET_INFO,
-    SET_COUNT,
-};
-
 // A directory listing, in PSRAM. Longer names are left out.
 #define MAX_FILES 100
-#define FILE_NAME_MAX 128
-typedef struct {
-    char name[FILE_NAME_MAX];
-    uint32_t size;
-    time_t mtime;
-} file_entry;
+#define FILE_NAME_MAX UI_FILE_NAME_MAX
+typedef ui_file file_entry;
 
 // All of this belongs to the UI task.
 static bool oled;
@@ -107,10 +86,15 @@ static int nfiles;
 static phonebook *book;           // the phone book screen's copy, in PSRAM
 static ui_list list;              // the list on screen: files or settings
 static screen_id scr;
-static screen_id back_to;         // where a confirm or a message returns
+static screen_id back_to;         // where a confirm returns
 static action confirm_act;
-static char msg[2][COLS + 1];
-static uint32_t msg_at;
+static bool note_on;              // a pop-up note is up
+static char note[UIS_TEXT_MAX];
+static uint32_t note_at;
+static uint32_t last_seen;        // uistate's last_seq the notes have shown
+static int page;                  // home page
+static uint32_t slide_at;         // when the sliding text last changed
+static uint32_t slide_key = 1;    // ...screen, page, highlight and beam name, to see it change
 static uint32_t beam_my_id;       // our send's id, from control_send
 static uint32_t cancel_starts;    // beam_starts when the cancel confirm opened
 static uint32_t cancel_id;        // ...and that send's id
@@ -118,11 +102,51 @@ static uint32_t recv_seen;        // recv_seq the inbox list has
 static char beam_file[FILE_NAME_MAX];
 static uistate us;                // copy of the IrDA state, each pass
 static uint32_t wake_seen;
-static bool asleep;
-static uint32_t last_input_ms;
+static ui_screen_mode mode;       // on, the screensaver or off
+static bool led_screen_on, led_saver_on, led_wifi_setup;   // what uistate has for the LED
+static uint64_t last_input_ms;   // 64-bit, so idle time never wraps
+static uint64_t woke_at;          // when an input last woke the screen
+static bool woke;
 static uint8_t timeout_min = UI_TIMEOUT_DEFAULT;
+static uint8_t saver_style = SAVER_DEFAULT;
+static uint16_t saver_secs = UI_SAVER_AFTER_DEFAULT;
+static saver sv;                  // the screensaver while it runs
+static uint32_t saver_ms;         // ...when it was last stepped
+static uint32_t saver_landed;     // ...landings passed on to uistate
+static bool unread;               // a file came in since the last input
+static uint32_t unread_seq;       // recv_seq it was checked at
 static uint8_t contrast = UI_CONTRAST_DEFAULT;
 
+// Activity on home: the call's start, its throughput each second, and the
+// speed of a beam either way.
+static bool call_was;
+static uint32_t call_at;
+static ui_hist hist;
+static ui_rate rate;
+static uint32_t rate_starts;      // beam_starts the rate is for
+static bool rate_recv;            // ...or a receive
+static uint32_t tick_at;          // last once-a-second sample
+static bool wifi_was_up;
+
+// File counts, from the last listing or count; -1 if not known.
+static int inbox_n = -1, outbox_n = -1;
+static uint32_t counted_at;
+
+// Who to beam to: the discovery's id and the file picked, and where it was
+// picked (the outbox or the flash drive), to go back to.
+static uint32_t find_my_id;
+static char pick_path[sizeof(USBHOST_BASE) + UI_DRIVE_DIR_MAX + FILE_NAME_MAX];
+_Static_assert(sizeof(pick_path) <= CONTROL_PATH_MAX, "a picked path must fit a send");
+static screen_id pick_from = SCR_OUTBOX;
+static ui_list pick_list;         // the list it was picked from, as it was
+
+// The flash drive: the folder on screen, the file picked in it and the
+// mount it was read from (usbhost_seq). usb_mode_next is the mode a USB
+// mode confirm changes to.
+static char drive_dir[UI_DRIVE_DIR_MAX];
+static uint32_t drive_size;
+static uint32_t drive_seq;
+static uint8_t usb_mode_next;
 // Wi-Fi setup. The list is the networks, then Rescan and Other.
 static wifi_net nets[WIFI_SCAN_MAX];
 static int nnets;
@@ -138,6 +162,8 @@ static bool join_secured;
 static join_state join_st;
 static wifi_fail join_fail;
 static uint32_t join_at;
+static bool qr_full;            // the network QR is up full screen
+static ui_dt dt;                  // the clock being set
 
 static uint32_t now_ms(void)
 {
@@ -159,6 +185,13 @@ static void load_settings(void)
     if (nvs_get_u8(h, "contrast", &v) == ESP_OK && v < UI_CONTRAST_LEVELS) {
         contrast = v;
     }
+    if (nvs_get_u8(h, "saver", &v) == ESP_OK && v < SAVER_STYLES) {
+        saver_style = v;
+    }
+    uint16_t secs;
+    if (nvs_get_u16(h, "saver_t", &secs) == ESP_OK && ui_saver_after_valid(secs)) {
+        saver_secs = secs;
+    }
     nvs_close(h);
 }
 
@@ -172,42 +205,43 @@ static void save_u8(const char *key, uint8_t v)
     }
 }
 
-// --- Drawing helpers ---
-
-static void row(int r, const char *label, const char *value)
+static void save_u16(const char *key, uint16_t v)
 {
-    char s[COLS + 1];
-    ui_fmt_row(s, sizeof(s), COLS, label, value);
-    display_text(0, r, s);
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u16(h, key, v);
+        nvs_commit(h);
+        nvs_close(h);
+    }
 }
 
-static void title(const char *t, const char *right)
+// --- Helpers ---
+
+static void draw(void);
+
+static void show_note(const char *text)
 {
-    row(0, t, right ? right : "");
+    snprintf(note, sizeof(note), "%s", text);
+    note_on = true;
+    note_at = now_ms();
 }
 
-static void fmt_ip(char *out, size_t size, uint32_t ip)
-{
-    snprintf(out, size, "%u.%u.%u.%u", (unsigned)(ip & 255), (unsigned)(ip >> 8 & 255),
-             (unsigned)(ip >> 16 & 255), (unsigned)(ip >> 24));
-}
-
-// Shows a message now, before something that blocks (taking the drive).
-static void show_now(const char *a, const char *b)
-{
-    display_clear();
-    display_text(0, 3, a);
-    display_text(0, 4, b);
-    display_flush();
-}
-
+// A note over screen then: two parts, joined with a space.
 static void message(const char *a, const char *b, screen_id then)
 {
-    snprintf(msg[0], sizeof(msg[0]), "%s", a);
-    snprintf(msg[1], sizeof(msg[1]), "%s", b);
-    msg_at = now_ms();
-    back_to = then;
-    scr = SCR_MESSAGE;
+    char t[UIS_TEXT_MAX + 8];
+    snprintf(t, sizeof(t), "%s%s%s", a, b[0] ? " " : "", b);
+    show_note(t);
+    scr = then;
+}
+
+// Shows a note now, before something that blocks (taking the drive). It
+// goes when the call returns.
+static void show_now(const char *a, const char *b)
+{
+    message(a, b, scr);
+    draw();
+    note_on = false;
 }
 
 static void confirm(action act, screen_id then)
@@ -251,12 +285,12 @@ static bool load_dir(const char *dir, bool newest)
         return false;
     }
     if (!storage_owned()) {
-        show_now("Getting the drive", "from the computer");
+        show_now("Getting the drive", "");
     }
     bool got = storage_acquire_wait(CONTROL_TAKE_MS);
     flush_input();
     if (!got) {
-        message("The computer has", "the drive", SCR_STATUS);
+        message("Drive: computer", "", SCR_STATUS);
         return false;
     }
     if (!storage_available()) {
@@ -287,6 +321,13 @@ static bool load_dir(const char *dir, bool newest)
     }
     storage_release();
     qsort(files, nfiles, sizeof(file_entry), newest ? newest_first : by_name);
+    if (nfiles < MAX_FILES) {
+        if (strcmp(dir, STORAGE_INBOX) == 0) {
+            inbox_n = nfiles;
+        } else {
+            outbox_n = nfiles;
+        }
+    }
     return true;
 }
 
@@ -331,33 +372,386 @@ static void open_settings(void)
     scr = SCR_SETTINGS;
 }
 
-static void start_beam(void)
+// Settings with the highlight on row sel.
+static void back_to_setting(int sel)
+{
+    open_settings();
+    ui_list_move(&list, sel);
+}
+
+// --- Clock and time zone ---
+
+static void open_date(void)
+{
+    time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    ui_dt_init(&dt, &tm);
+    scr = SCR_DATE;
+}
+
+// Sets the clock from the fields, read as local time in the current zone.
+static void date_done(void)
+{
+    time_t t = ui_dt_to_epoch(&dt);
+    struct timeval tv = {.tv_sec = t, .tv_usec = 0};
+    if (t == (time_t)-1 || settimeofday(&tv, NULL) != 0) {
+        back_to_setting(SET_DATE);
+        message("Couldn't set the clock", "", SCR_SETTINGS);
+        return;
+    }
+    ESP_LOGI(TAG, "clock set to %04d-%02d-%02d %02d:%02d local", dt.year, dt.month, dt.day,
+             dt.hour, dt.minute);
+    back_to_setting(SET_DATE);
+    message("Clock set", "", SCR_SETTINGS);
+}
+
+// The list has a Custom row first when the saved zone isn't one of ours.
+static int tz_custom(void)
+{
+    char cur[TZ_MAX + 1];
+    tz_copy(cur, sizeof(cur));
+    return tz_find(cur) < 0 ? 1 : 0;
+}
+
+static void open_tz(void)
+{
+    char cur[TZ_MAX + 1];
+    tz_copy(cur, sizeof(cur));
+    int z = tz_find(cur);
+    int custom = z < 0 ? 1 : 0;
+    ui_list_init(&list, tz_zone_count + custom, LIST_ROWS);
+    if (z > 0) {
+        ui_list_move(&list, z);
+    }
+    scr = SCR_TZ;
+}
+
+static void press_tz(void)
+{
+    int custom = tz_custom();
+    int z = list.sel - custom;
+    if (z >= 0 && z < tz_zone_count) {
+        if (!tz_set(tz_zones[z].posix)) {
+            message("Couldn't save it", "", SCR_TZ);
+            return;
+        }
+        ESP_LOGI(TAG, "time zone %s", tz_zones[z].posix);
+    }
+    back_to_setting(SET_TZ);
+}
+
+// Counts the regular files in dir, -1 if it can't be read. Holding the
+// volume.
+static int count_dir(const char *dir)
+{
+    DIR *d = opendir(dir);
+    if (!d) {
+        return -1;
+    }
+    int n = 0;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (de->d_name[0] != '.' && de->d_type != DT_DIR) {
+            n++;
+        }
+    }
+    closedir(d);
+    return n;
+}
+
+// The storage page's counts, only when Pollen has the drive already: never
+// takes it from the computer for a turn of the encoder.
+static void count_files(void)
+{
+    storage_state st;
+    storage_status(&st);
+    if (st.host || !st.owned || !st.available) {
+        return;
+    }
+    storage_acquire();
+    if (storage_owned() && storage_available()) {
+        inbox_n = count_dir(STORAGE_INBOX);
+        outbox_n = count_dir(STORAGE_OUTBOX);
+    }
+    storage_release();
+}
+
+// Looks for PDAs to beam the highlighted file to.
+static void find_pdas(void)
+{
+    control_discover(&find_my_id);
+    ui_list_init(&list, 1, LIST_ROWS);
+    scr = SCR_PICK;
+}
+
+static void pick_file(void)
 {
     if (list.sel >= nfiles) {
         return;
     }
+    pick_list = list;
+    pick_from = SCR_OUTBOX;
     snprintf(beam_file, sizeof(beam_file), "%s", files[list.sel].name);
-    char path[FILE_NAME_MAX + 32];
-    snprintf(path, sizeof(path), STORAGE_OUTBOX "/%s", beam_file);
-    if (!storage_owned()) {
-        show_now("Getting the drive", "from the computer");
+    snprintf(pick_path, sizeof(pick_path), STORAGE_OUTBOX "/%s", beam_file);
+    find_pdas();
+}
+
+// Back to the list the beam's file was picked from, as it was.
+static void back_to_pick(void)
+{
+    scr = pick_from;
+    list = pick_list;
+    ui_list_set_count(&list, nfiles);
+}
+
+// From the UI loop: the discovery's result turns into the list.
+static bool pick_tick(void)
+{
+    static uint32_t shown;
+    if (scr != SCR_PICK || us.found_id != find_my_id || shown == find_my_id) {
+        return false;
     }
-    control_result res = control_send(path, &beam_my_id);
+    shown = find_my_id;
+    ui_list_init(&list, us.found_n ? us.found_n + 1 : 1, LIST_ROWS);
+    return true;
+}
+
+static void start_beam(uint32_t addr)
+{
+    if (!storage_owned()) {
+        show_now("Getting the drive", "");
+    }
+    control_result res = control_send(pick_path, addr, &beam_my_id);
     flush_input();
-    switch (res) {
-    case CONTROL_OK:
+    if (res == CONTROL_OK) {
         scr = SCR_BEAM;
-        break;
+        return;
+    }
+    back_to_pick();
+    switch (res) {
     case CONTROL_NO_DRIVE:
-        message("The computer has", "the drive", SCR_OUTBOX);
+        message("Drive: computer", "", scr);
         break;
     case CONTROL_NO_STORAGE:
-        message("No storage, format", "it in settings", SCR_OUTBOX);
+        message("No storage, format", "it in settings", scr);
         break;
-    case CONTROL_NO_FILE:
-        message("The file is gone", "", SCR_OUTBOX);
+    case CONTROL_NO_FLASH:
+        message("No flash drive", "", scr);
+        break;
+    default:
+        message("The file is gone", "", scr);
         break;
     }
+}
+
+static void press_pick(void)
+{
+    bool waiting = us.found_id != find_my_id;
+    if (waiting) {
+        return;
+    }
+    if (list.sel < us.found_n) {
+        start_beam(us.found[list.sel].addr);
+    } else {
+        find_pdas();
+    }
+}
+
+// --- Flash drive ---
+
+static int drive_order(const void *a, const void *b)
+{
+    const file_entry *x = a, *y = b;
+    return udrive_order(x->dir, x->name, y->dir, y->name);
+}
+
+// Reads the folder drive_dir on the flash drive into files, folders first.
+// Leaves files empty when no drive is mounted; a folder that's gone goes
+// back to the root.
+static void load_drive(void)
+{
+    nfiles = 0;
+    drive_seq = usbhost_seq();
+    if (!files || !usbhost_acquire()) {
+        drive_dir[0] = 0;
+        return;
+    }
+    char path[sizeof(USBHOST_BASE) + UI_DRIVE_DIR_MAX + FILE_NAME_MAX + 2];
+    snprintf(path, sizeof(path), USBHOST_BASE "/%s", drive_dir);
+    DIR *d = opendir(path);
+    if (!d && drive_dir[0]) {
+        drive_dir[0] = 0;
+        d = opendir(USBHOST_BASE);
+    }
+    if (d) {
+        struct dirent *de;
+        while (nfiles < MAX_FILES && (de = readdir(d))) {
+            size_t len = strlen(de->d_name);
+            if (udrive_hidden(de->d_name) || len >= FILE_NAME_MAX) {
+                continue;
+            }
+            file_entry *f = &files[nfiles];
+            memcpy(f->name, de->d_name, len + 1);
+            f->dir = de->d_type == DT_DIR;
+            f->size = 0;
+            f->mtime = 0;
+            if (!f->dir) {
+                struct stat st;
+                snprintf(path, sizeof(path), USBHOST_BASE "/%s%s%s", drive_dir,
+                         drive_dir[0] ? "/" : "", f->name);
+                if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+                    continue;
+                }
+                f->size = (uint32_t)st.st_size;
+                f->mtime = st.st_mtime;
+            }
+            nfiles++;
+        }
+        closedir(d);
+    }
+    usbhost_release();
+    qsort(files, nfiles, sizeof(file_entry), drive_order);
+}
+
+static void open_drive(void)
+{
+    drive_dir[0] = 0;
+    load_drive();
+    ui_list_init(&list, nfiles, LIST_ROWS);
+    scr = SCR_DRIVE;
+}
+
+// Up a folder, with the highlight on the one we came out of.
+static void drive_up(void)
+{
+    char came[FILE_NAME_MAX];
+    snprintf(came, sizeof(came), "%s", upath_last(drive_dir));
+    upath_up(drive_dir);
+    load_drive();
+    ui_list_init(&list, nfiles, LIST_ROWS);
+    for (int i = 0; i < nfiles; i++) {
+        if (files[i].dir && strcmp(files[i].name, came) == 0) {
+            ui_list_move(&list, i);
+            break;
+        }
+    }
+}
+
+static void press_drive(void)
+{
+    if (list.sel >= nfiles) {
+        return;
+    }
+    const file_entry *f = &files[list.sel];
+    if (f->dir) {
+        char next[UI_DRIVE_DIR_MAX];
+        if (!upath_join(next, sizeof(next), drive_dir, f->name)) {
+            message("Too deep for Pollen", "", SCR_DRIVE);
+            return;
+        }
+        memcpy(drive_dir, next, sizeof(drive_dir));
+        load_drive();
+        ui_list_init(&list, nfiles, LIST_ROWS);
+        return;
+    }
+    pick_list = list;
+    snprintf(beam_file, sizeof(beam_file), "%s", f->name);
+    drive_size = f->size;
+    ui_list_init(&list, 2, LIST_ROWS);
+    scr = SCR_DRIVE_FILE;
+}
+
+// The file picked on the drive, as a full path. False if it won't fit.
+static bool drive_path(char *out, size_t size)
+{
+    int n = snprintf(out, size, USBHOST_BASE "/%s%s%s", drive_dir, drive_dir[0] ? "/" : "", beam_file);
+    return n > 0 && (size_t)n < size;
+}
+
+// Copies the file picked on the drive into the outbox.
+static void drive_copy_out(void)
+{
+    char src[sizeof(pick_path)], made[FILE_NAME_MAX];
+    scr = SCR_DRIVE;
+    list = pick_list;
+    if (!drive_path(src, sizeof(src))) {
+        message("Copy failed", "", SCR_DRIVE);
+        return;
+    }
+    show_now("Copying", "");
+    bool ok = false;
+    if (storage_acquire_wait(CONTROL_TAKE_MS)) {
+        if (storage_available() && usbhost_acquire()) {
+            ok = usbhost_copy(src, STORAGE_OUTBOX, made, sizeof(made));
+            usbhost_release();
+            storage_refresh_free();
+        }
+        storage_release();
+    }
+    flush_input();
+    if (ok && outbox_n >= 0) {
+        outbox_n++;
+    }
+    message(ok ? "Copied to outbox" : "Copy failed", "", SCR_DRIVE);
+}
+
+static void press_drive_file(void)
+{
+    if (list.sel == 0) {
+        if (!drive_path(pick_path, sizeof(pick_path))) {
+            scr = SCR_DRIVE;
+            list = pick_list;
+            message("The name is too long", "", SCR_DRIVE);
+            return;
+        }
+        pick_from = SCR_DRIVE;
+        find_pdas();
+    } else {
+        drive_copy_out();
+    }
+}
+
+// The inbox's press in Flash drive mode: copies the file to the drive's
+// Pollen/inbox.
+static void inbox_to_drive(void)
+{
+    if (list.sel >= nfiles || usbhost_mode() != USB_MODE_DRIVE) {
+        return;
+    }
+    if (!usbhost_mounted()) {
+        message("No flash drive", "", SCR_INBOX);
+        return;
+    }
+    char src[sizeof(STORAGE_INBOX) + FILE_NAME_MAX + 1], made[FILE_NAME_MAX];
+    snprintf(src, sizeof(src), STORAGE_INBOX "/%s", files[list.sel].name);
+    show_now("Copying", "");
+    bool ok = false;
+    if (storage_acquire_wait(CONTROL_TAKE_MS)) {
+        if (usbhost_acquire()) {
+            ok = usbhost_make_inbox() && usbhost_copy(src, USBHOST_INBOX, made, sizeof(made));
+            usbhost_refresh_free();
+            usbhost_release();
+        }
+        storage_release();
+    }
+    flush_input();
+    message(ok ? "Copied to drive" : "Copy failed", "", SCR_INBOX);
+}
+
+// From the UI loop: a drive plugged in or pulled while its screens show.
+static bool drive_tick(void)
+{
+    if ((scr != SCR_DRIVE && scr != SCR_DRIVE_FILE) || usbhost_seq() == drive_seq) {
+        return false;
+    }
+    if (scr == SCR_DRIVE_FILE || !usbhost_mounted()) {
+        drive_dir[0] = 0;
+    }
+    load_drive();
+    ui_list_init(&list, nfiles, LIST_ROWS);
+    scr = SCR_DRIVE;
+    return true;
 }
 
 // --- Wi-Fi setup ---
@@ -540,375 +934,173 @@ static void text_input(const input_event *ev, int btn)
     }
 }
 
-// --- Screens ---
+// --- Drawing ---
 
-static void draw_status(void)
+// The view handed to uidraw; only the current screen's parts are filled.
+static ui_view view;
+
+static void fill_status(ui_view *v)
 {
-    char s[32], a[8], b[8];
     time_t now = time(NULL);
-    struct tm tm;
-    localtime_r(&now, &tm);
-    ui_fmt_clock(s, sizeof(s), &tm);
-    title("Pollen", s);
-
-    char ssid[WIFI_SSID_MAX + 1];
-    wifi_phase wp = wifi_get(ssid);
-    if (wp == WIFI_OFF) {
-        row(1, "Wi-Fi", "off");
-    } else {
-        row(1, "Wi-Fi", ssid);
-        uint32_t ip = wifi_ip();
-        if (wp == WIFI_UP && ip) {
-            fmt_ip(s, sizeof(s), ip);
-            row(2, "", s);
-        } else {
-            row(2, "", "connecting");
-        }
-    }
-
-    if (us.receiving) {
-        ui_fmt_size(a, sizeof(a), us.recv_bytes);
-        snprintf(s, sizeof(s), "getting %s", a);
-    } else if (us.beaming) {
-        snprintf(s, sizeof(s), "beam %d%%", ui_percent(us.beam_done, us.beam_total));
-    } else if (us.linked) {
-        snprintf(s, sizeof(s), "%.8s %lu", us.peer[0] ? us.peer : "PDA", (unsigned long)us.baud);
-    } else {
-        snprintf(s, sizeof(s), "idle");
-    }
-    row(3, "IR", s);
-
+    localtime_r(&now, &v->now);
+    v->wifi = wifi_get(v->wifi_ssid);
+    v->wifi_ip = wifi_ip();
     pppserver_state ps;
     pppserver_status(&ps);
+    v->ppp_line = ps.line;
+    v->ppp_in = ps.bytes_in;
+    v->ppp_out = ps.bytes_out;
     bbs_state bs;
     bbs_status(&bs);
-    if (bs.connected && us.call_active) {
-        row(4, "Call", bs.name);
-    } else if (ps.line) {
-        ui_fmt_size(a, sizeof(a), ps.bytes_in);
-        ui_fmt_size(b, sizeof(b), ps.bytes_out);
-        snprintf(s, sizeof(s), "in %s out %s", a, b);
-        row(4, "Call", s);
-    } else {
-        row(4, "Call", us.call_active ? "connecting" : "none");
-    }
-
+    v->bbs_connected = bs.connected;
+    snprintf(v->bbs_name, sizeof(v->bbs_name), "%s", bs.name);
     storage_state st;
     storage_status(&st);
-    row(5, "USB", st.host_has ? "computer has it" : !st.host ? "no computer"
-                  : st.owned ? "Pollen has it" : "changing hands");
-
-    uint32_t kb = storage_free_kb();
-    if (st.owned && !st.available) {
-        row(6, "Free", "not formatted");
-    } else if (kb == UINT32_MAX) {
-        row(6, "Free", "?");
-    } else {
-        ui_fmt_size(a, sizeof(a), (uint64_t)kb * 1024);
-        row(6, "Free", a);
-    }
-    display_text(0, 7, us.last);
+    v->usb_host = st.host;
+    v->usb_host_has = st.host_has;
+    v->usb_owned = st.owned;
+    v->usb_available = st.available;
+    v->free_kb = storage_free_kb();
+    v->total_kb = storage_total_kb();
+    v->usb_mode = usbhost_mode();
+    v->stick = usbhost_get_state();
+    v->stick_free_kb = usbhost_free_kb();
+    v->stick_total_kb = usbhost_total_kb();
+    v->save_to = usbhost_save_to();
+    v->inbox_n = inbox_n;
+    v->outbox_n = outbox_n;
+    v->wifi_rssi = wifi_rssi();
+    v->bbs_in = bs.bytes_in;
+    v->bbs_out = bs.bytes_out;
+    v->call_secs = us.call_active ? (now_ms() - call_at) / 1000 : 0;
+    v->hist = &hist;
+    v->rate_bps = ui_rate_bps(&rate);
+    // Data on the move: a beam either way, or call bytes in the last second.
+    v->ir_moving = us.beaming ? us.beam_stage == BEAM_SENDING
+                   : us.receiving || (us.call_active && ui_hist_get(&hist, 0) > 0);
+    v->page = page;
+    v->qr_full = qr_full;
 }
 
-static void draw_files(const char *name)
+static void fill_info(ui_view *v)
 {
-    char s[COLS + 1], sz[8];
-    if (nfiles == 0) {
-        title(name, "");
-        display_text(0, 2, "(empty)");
-        return;
-    }
-    if (scr == SCR_INBOX) {
-        // The date of the file under the highlight.
-        struct tm tm;
-        localtime_r(&files[list.sel].mtime, &tm);
-        ui_fmt_date(s, sizeof(s), &tm);
-        title(name, s);
-    } else {
-        snprintf(s, sizeof(s), "%d/%d", list.sel + 1, nfiles);
-        title(name, s);
-    }
-    for (int i = 0; i < LIST_ROWS && list.top + i < nfiles; i++) {
-        const file_entry *f = &files[list.top + i];
-        ui_fmt_size(sz, sizeof(sz), f->size);
-        // The name is cut so the size fits.
-        char nm[COLS + 1];
-        snprintf(nm, sizeof(nm), "%.*s", COLS - 1 - (int)strlen(sz), f->name);
-        row(1 + i, nm, sz);
-        if (list.top + i == list.sel) {
-            display_invert_row(1 + i);
-        }
-    }
-}
-
-static void setting_text(int item, const char **label, char *value, size_t size)
-{
-    char ssid[WIFI_SSID_MAX + 1];
-    value[0] = 0;
-    switch (item) {
-    case SET_INBOX:
-        *label = "Inbox";
-        break;
-    case SET_WIFI:
-        *label = "Wi-Fi";
-        wifi_saved_ssid(ssid);
-        snprintf(value, size, "%s", ssid[0] ? ssid : "off");
-        break;
-    case SET_FORGET:
-        *label = "Forget Wi-Fi";
-        break;
-    case SET_TZ:
-        *label = "Time zone";
-        tz_copy(value, size);
-        break;
-    case SET_WEBPASS:
-        *label = "Web password";
-        snprintf(value, size, "%s", webpass_on ? "set" : "off");
-        break;
-    case SET_PHONE:
-        *label = "Phone book";
-        break;
-    case SET_TIMEOUT:
-        *label = "Screen off";
-        if (timeout_min) {
-            snprintf(value, size, "%u min", timeout_min);
-        } else {
-            snprintf(value, size, "never");
-        }
-        break;
-    case SET_CONTRAST:
-        *label = "Contrast";
-        snprintf(value, size, "%s", ui_contrast_name(contrast));
-        break;
-    case SET_FORMAT:
-        *label = "Format storage";
-        break;
-    default:
-        *label = "Info";
-        break;
-    }
-}
-
-static void draw_settings(void)
-{
-    title("Settings", "");
-    for (int i = 0; i < LIST_ROWS && list.top + i < SET_COUNT; i++) {
-        const char *label;
-        char value[COLS + 1];
-        setting_text(list.top + i, &label, value, sizeof(value));
-        row(1 + i, label, value);
-        if (list.top + i == list.sel) {
-            display_invert_row(1 + i);
-        }
-    }
-}
-
-// Name and number, the number in full and the name cut to fit.
-static void draw_phonebook(void)
-{
-    char s[COLS + 1];
-    if (book->count == 0) {
-        title("Phone book", "");
-        display_text(0, 2, "(empty)");
-        return;
-    }
-    snprintf(s, sizeof(s), "%d/%d", list.sel + 1, book->count);
-    title("Phone book", s);
-    for (int i = 0; i < LIST_ROWS && list.top + i < book->count; i++) {
-        const phonebook_entry *e = &book->e[list.top + i];
-        char num[COLS + 1], nm[COLS + 1];
-        snprintf(num, sizeof(num), "%.*s", COLS / 2, e->number);
-        snprintf(nm, sizeof(nm), "%.*s", COLS - 1 - (int)strlen(num), e->name);
-        row(1 + i, nm, num);
-        if (list.top + i == list.sel) {
-            display_invert_row(1 + i);
-        }
-    }
-}
-
-static void draw_info(void)
-{
-    char s[COLS + 1], a[8], b[8];
-    title("Info", "");
     const esp_app_desc_t *app = esp_app_get_description();
-    row(1, "Version", app->version);
-    row(2, "Built", app->date);
-    uint8_t mac[6] = {0};
-    esp_efuse_mac_get_default(mac);
-    snprintf(s, sizeof(s), "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3],
-             mac[4], mac[5]);
-    row(3, "MAC", s);
-    ui_fmt_size(a, sizeof(a), heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
-    ui_fmt_size(b, sizeof(b), heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
-    snprintf(s, sizeof(s), "%s PSRAM %s", a, b);
-    row(4, "Heap", s);
-    snprintf(s, sizeof(s), "%lu", (unsigned long)us.frames_good);
-    row(5, "IR frames", s);
-    snprintf(s, sizeof(s), "%lu", (unsigned long)us.frames_bad_fcs);
-    row(6, "Bad FCS", s);
-    snprintf(s, sizeof(s), "%lu/%lu", (unsigned long)us.frames_overrun,
-             (unsigned long)us.frames_aborted);
-    row(7, "Overrun/abort", s);
+    snprintf(v->version, sizeof(v->version), "%s", app->version);
+    snprintf(v->built, sizeof(v->built), "%s", app->date);
+    memset(v->mac, 0, sizeof(v->mac));
+    esp_efuse_mac_get_default(v->mac);
+    v->heap_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    v->heap_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
 }
 
-static const char *stage_text(uint8_t stage)
+// Fills the view and draws it. True if something on it moves.
+static bool draw_view(void)
 {
-    switch (stage) {
-    case BEAM_DISCOVERING: return "Looking for a PDA";
-    case BEAM_CONNECTING: return "Connecting";
-    case BEAM_QUERYING: return "Looking up OBEX";
-    case BEAM_OPENING: return "Opening";
-    case BEAM_SENDING: return "Sending";
-    case BEAM_CLOSING: return "Closing";
-    default: return "Starting";
+    ui_view *v = &view;
+    uint32_t now = now_ms();
+    v->scr = scr;
+    v->list = list;
+    v->us = us;
+    v->ms = now;
+    // Sliding text slides once more when the screen, page, highlight or the
+    // name of the beam in or out changes.
+    uint32_t key = (uint32_t)scr * 4096 + (uint32_t)page * 1024 + (uint32_t)list.sel;
+    const char *name = us.beaming ? us.beam_name : us.receiving ? us.recv_name : "";
+    for (; *name; name++) {
+        key = (key ^ (uint8_t)*name) * 16777619u;
     }
-}
-
-static void draw_beam(void)
-{
-    char s[COLS + 1], a[8], b[8];
-    title("Beam", "");
-    display_text(0, 1, beam_file);
-    if (us.beam_done_id == beam_my_id) {
-        if (us.beam_ok) {
-            display_text(0, 3, "Sent");
-        } else {
-            display_text(0, 3, "Failed:");
-            // Up to two rows of the reason.
-            display_text(0, 4, us.beam_result);
-            if (strlen(us.beam_result) > COLS) {
-                display_text(0, 5, us.beam_result + COLS);
-            }
-        }
-        return;
+    if (key != slide_key) {
+        slide_key = key;
+        slide_at = now;
     }
-    if (!us.beaming) {
-        display_text(0, 3, "Starting");
-        return;
-    }
-    display_text(0, 3, stage_text(us.beam_stage));
-    ui_fmt_size(a, sizeof(a), us.beam_done);
-    ui_fmt_size(b, sizeof(b), us.beam_total);
-    snprintf(s, sizeof(s), "%s of %s", a, b);
-    char pct[6];
-    snprintf(pct, sizeof(pct), "%d%%", ui_percent(us.beam_done, us.beam_total));
-    row(5, s, pct);
-    ui_fmt_bar(s, sizeof(s), COLS, us.beam_done, us.beam_total);
-    display_text(0, 6, s);
-}
-
-static void draw_wifi(void)
-{
-    char s[COLS + 1], saved[WIFI_SSID_MAX + 1];
-    if (scan_wait) {
-        title("Wi-Fi", "");
-        display_text(0, 3, "Scanning");
-        return;
-    }
-    snprintf(s, sizeof(s), "%d found", nnets);
-    title("Wi-Fi", s);
-    wifi_saved_ssid(saved);
-    bool have_saved = saved[0] != 0;
-    for (int i = 0; i < LIST_ROWS && list.top + i < nnets + 2; i++) {
-        int item = list.top + i;
-        if (item == nnets) {
-            row(1 + i, " Rescan", "");
-        } else if (item == nnets + 1) {
-            row(1 + i, " Other...", "");
-        } else {
-            // '>' for the saved network, '*' for a password, then bars.
-            const wifi_net *n = &nets[item];
-            char bars[8], right[12], name[COLS + 1];
-            ui_fmt_bars(bars, sizeof(bars), n->rssi);
-            snprintf(right, sizeof(right), "%c%s", n->secured ? '*' : ' ', bars);
-            bool mine = have_saved && strcmp(saved, n->ssid) == 0;
-            snprintf(name, sizeof(name), "%c%.*s", mine ? '>' : ' ', COLS - 7, n->ssid);
-            row(1 + i, name, right);
-        }
-        if (item == list.sel) {
-            display_invert_row(1 + i);
-        }
-    }
-}
-
-static void draw_text(void)
-{
-    char s[COLS + 1], n[8];
-    title(entry_web ? "Web password" : entry_ssid ? "Network name" : "Password", "done");
-    snprintf(n, sizeof(n), "%d", entry.len);
-    row(1, entry_web ? "user pollen" : entry_ssid ? "" : join_ssid, n);
-    ui_text_view(&entry, s, sizeof(s), COLS);
-    display_text(0, 3, s);
-    ui_text_strip(&entry, s, sizeof(s), COLS);
-    display_text(0, 5, s);
-    row(7, "del", ui_charset_name((entry.set + 1) % UI_SETS));
-}
-
-static void draw_join(void)
-{
-    char s[COLS + 1];
-    title("Wi-Fi", "");
-    switch (join_st) {
-    case JOIN_WAIT:
-        display_text(0, 2, "Connecting to");
-        display_text(0, 3, join_ssid);
-        snprintf(s, sizeof(s), "%lu s", (unsigned long)((now_ms() - join_at) / 1000));
-        display_text(0, 5, s);
+    v->slide_ms = now - slide_at;
+    // The top bar is on every screen.
+    fill_status(v);
+    switch (scr) {
+    case SCR_STATUS:
         break;
-    case JOIN_UP:
-        display_text(0, 2, "Connected to");
-        display_text(0, 3, join_ssid);
-        fmt_ip(s, sizeof(s), wifi_ip());
-        display_text(0, 4, s);
+    case SCR_DRIVE:
+    case SCR_DRIVE_FILE:
+        v->files = files;
+        v->nfiles = nfiles;
+        snprintf(v->drive_dir, sizeof(v->drive_dir), "%s", drive_dir);
+        snprintf(v->beam_file, sizeof(v->beam_file), "%s", beam_file);
+        v->beam_size = drive_size;
         break;
-    case JOIN_FAILED:
-        display_text(0, 2, join_fail == WIFI_FAIL_PASSWORD ? "Wrong password"
-                         : join_fail == WIFI_FAIL_NOT_FOUND ? "Network not found"
-                         : join_fail == WIFI_FAIL_TIMEOUT ? "No answer in 20 s"
-                         : "Couldn't connect");
-        display_text(0, 3, join_ssid);
-        display_text(0, 6, "Press to try again");
+    case SCR_INBOX:
+    case SCR_OUTBOX:
+        v->files = files;
+        v->nfiles = nfiles;
+        if (scr == SCR_INBOX && nfiles) {
+            localtime_r(&files[list.sel].mtime, &v->sel_mtime);
+        }
+        break;
+    case SCR_DATE:
+        v->dt = dt;
+        tz_copy(v->tz, sizeof(v->tz));
+        break;
+    case SCR_TZ:
+        tz_copy(v->tz, sizeof(v->tz));
+        break;
+    case SCR_SETTINGS:
+        wifi_saved_ssid(v->saved_ssid);
+        tz_copy(v->tz, sizeof(v->tz));
+        v->webpass_on = webpass_on;
+        v->timeout_min = timeout_min;
+        v->saver_style = saver_style;
+        v->saver_secs = saver_secs;
+        v->contrast = contrast;
+        v->led = led_get_setting();
+        break;
+    case SCR_INFO:
+        fill_info(v);
+        break;
+    case SCR_PHONE:
+        v->book = book;
+        break;
+    case SCR_BEAM:
+    case SCR_PICK:
+        snprintf(v->beam_file, sizeof(v->beam_file), "%s", beam_file);
+        v->beam_my_id = beam_my_id;
+        v->pick_wait = us.found_id != find_my_id;
+        break;
+    case SCR_CONFIRM:
+        v->confirm_act = confirm_act;
+        v->usb_mode_next = usb_mode_next;
+        break;
+    case SCR_WIFI:
+        v->scan_wait = scan_wait;
+        v->nets = nets;
+        v->nnets = nnets;
+        if (!scan_wait) {
+            wifi_saved_ssid(v->saved_ssid);
+        }
+        break;
+    case SCR_TEXT:
+        v->entry = &entry;
+        v->entry_ssid = entry_ssid;
+        v->entry_web = entry_web;
+        snprintf(v->join_ssid, sizeof(v->join_ssid), "%s", join_ssid);
+        break;
+    case SCR_JOIN:
+        snprintf(v->join_ssid, sizeof(v->join_ssid), "%s", join_ssid);
+        v->join_st = join_st;
+        v->join_fail = join_fail;
+        v->join_secs = (now - join_at) / 1000;
         break;
     }
-}
-
-static void draw_confirm(void)
-{
-    static const char *text[][2] = {
-        [ACT_CANCEL_BEAM] = {"Cancel the beam?", ""},
-        [ACT_HANG_UP] = {"Hang up the call?", ""},
-        [ACT_FORGET_WIFI] = {"Forget the Wi-Fi", "network?"},
-        [ACT_FORMAT] = {"Format storage?", "Erases every file."},
-        [ACT_FORMAT_SURE] = {"Really erase inbox", "and outbox?"},
-        [ACT_DISCARD_TEXT] = {"Throw away what", "you typed?"},
-    };
-    title("Confirm", "");
-    display_text(0, 2, text[confirm_act][0]);
-    display_text(0, 3, text[confirm_act][1]);
-    display_text(0, 6, "Press to confirm");
+    v->note_on = note_on;
+    snprintf(v->note, sizeof(v->note), "%s", note);
+    v->saver = mode == UI_SCREEN_SAVER ? &sv : NULL;
+    v->unread = unread;
+    bool moving = uidraw(v);
+    display_flush();
+    return moving;
 }
 
 static void draw(void)
 {
-    display_clear();
-    switch (scr) {
-    case SCR_STATUS: draw_status(); break;
-    case SCR_INBOX: draw_files("Inbox"); break;
-    case SCR_OUTBOX: draw_files("Outbox"); break;
-    case SCR_SETTINGS: draw_settings(); break;
-    case SCR_INFO: draw_info(); break;
-    case SCR_PHONE: draw_phonebook(); break;
-    case SCR_BEAM: draw_beam(); break;
-    case SCR_CONFIRM: draw_confirm(); break;
-    case SCR_MESSAGE:
-        display_text(0, 3, msg[0]);
-        display_text(0, 4, msg[1]);
-        break;
-    case SCR_WIFI: draw_wifi(); break;
-    case SCR_TEXT: draw_text(); break;
-    case SCR_JOIN: draw_join(); break;
-    }
-    display_flush();
+    draw_view();
 }
 
 // --- Input ---
@@ -928,6 +1120,7 @@ static void do_confirmed(void)
         break;
     case ACT_FORGET_WIFI:
         wifi_forget();
+        wifi_was_up = false;
         message("Wi-Fi forgotten", "", SCR_SETTINGS);
         break;
     case ACT_FORMAT:
@@ -936,16 +1129,35 @@ static void do_confirmed(void)
     case ACT_DISCARD_TEXT:
         leave_entry(entry_web ? SCR_SETTINGS : SCR_WIFI);
         break;
+    case ACT_USB_MODE: {
+        // Not under a file being written either way, by a beam or by the
+        // computer.
+        storage_state st;
+        storage_status(&st);
+        if (us.beaming || us.receiving) {
+            message("Busy, try after", "the beam", SCR_SETTINGS);
+        } else if (st.host_has) {
+            message("Unplug the", "computer first", SCR_SETTINGS);
+        } else if (!usbhost_mode_save((usb_mode)usb_mode_next)) {
+            message("Couldn't save it", "", SCR_SETTINGS);
+        } else {
+            ESP_LOGI(TAG, "USB mode %s, restarting", usb_mode_name(usb_mode_next));
+            show_now("Restarting", "");
+            vTaskDelay(pdMS_TO_TICKS(500));
+            esp_restart();
+        }
+        break;
+    }
     case ACT_FORMAT_SURE:
         if (!storage_owned()) {
-            show_now("Getting the drive", "from the computer");
+            show_now("Getting the drive", "");
         }
         control_result res = control_format();
         flush_input();
         if (res == CONTROL_OK) {
             message("Formatting", "", SCR_STATUS);
         } else {
-            message("The computer has", "the drive", SCR_SETTINGS);
+            message("Drive: computer", "", SCR_SETTINGS);
         }
         break;
     }
@@ -961,10 +1173,21 @@ static void press_setting(void)
         open_wifi();
         break;
     case SET_TZ:
-        message("Set from the serial", "console: tz", SCR_SETTINGS);
+        open_tz();
+        break;
+    case SET_DATE:
+        open_date();
         break;
     case SET_FORGET:
         confirm(ACT_FORGET_WIFI, SCR_SETTINGS);
+        break;
+    case SET_SAVER:
+        saver_style = saver_style_next(saver_style);
+        save_u8("saver", saver_style);
+        break;
+    case SET_SAVER_T:
+        saver_secs = ui_saver_after_next(saver_secs);
+        save_u16("saver_t", saver_secs);
         break;
     case SET_TIMEOUT:
         timeout_min = ui_timeout_next(timeout_min);
@@ -974,6 +1197,21 @@ static void press_setting(void)
         contrast = (contrast + 1) % UI_CONTRAST_LEVELS;
         display_contrast(ui_contrast_value(contrast));
         save_u8("contrast", contrast);
+        break;
+    case SET_LED:
+        led_set_setting((led_get_setting() + 1) % LED_LEVELS);
+        break;
+    case SET_USBMODE:
+        usb_mode_next = usbhost_mode() == USB_MODE_DRIVE ? USB_MODE_COMPUTER : USB_MODE_DRIVE;
+        confirm(ACT_USB_MODE, SCR_SETTINGS);
+        break;
+    case SET_SAVETO:
+        if (usbhost_mode() != USB_MODE_DRIVE) {
+            message("Set USB mode to", "Drive first", SCR_SETTINGS);
+        } else if (!usbhost_save_to_set(usbhost_save_to() == SAVE_TO_DRIVE ? SAVE_TO_POLLEN
+                                        : SAVE_TO_DRIVE)) {
+            message("Couldn't save it", "", SCR_SETTINGS);
+        }
         break;
     case SET_FORMAT:
         confirm(ACT_FORMAT, SCR_SETTINGS);
@@ -985,6 +1223,7 @@ static void press_setting(void)
         open_web_entry();
         break;
     case SET_INFO:
+        ui_list_init(&list, UI_INFO_ROWS, LIST_ROWS);
         scr = SCR_INFO;
         break;
     }
@@ -1009,17 +1248,25 @@ static void on_input(const input_event *ev)
     bool step = ev->type == INPUT_ENC_STEP;
     int btn = ev->type == INPUT_BTN_DOWN ? ev->gpio : -1;
 
-    // A confirm takes a press; anything else backs out and does nothing more.
-    if (scr == SCR_CONFIRM) {
-        if (press) {
-            do_confirmed();
-        } else {
-            scr = back_to;
-        }
+    // The full screen QR goes with any input too.
+    if (qr_full) {
+        qr_full = false;
         return;
     }
-    if (scr == SCR_MESSAGE) {
-        scr = back_to;
+    // A note goes with any input, which does nothing else.
+    if (note_on) {
+        note_on = false;
+        return;
+    }
+    // A confirm: the press or bottom right is yes, top left is no, the rest
+    // do nothing.
+    if (scr == SCR_CONFIRM) {
+        // The last format confirm takes the press only.
+        if (press || (btn == BTN_CANCEL && confirm_act != ACT_FORMAT_SURE)) {
+            do_confirmed();
+        } else if (btn == BTN_HOME) {
+            scr = back_to;
+        }
         return;
     }
     if (scr == SCR_TEXT) {
@@ -1030,8 +1277,38 @@ static void on_input(const input_event *ev)
         open_settings();
         return;
     }
+    // Setting the clock: back cancels, done sets it.
+    if (btn == BTN_HOME && scr == SCR_DATE) {
+        back_to_setting(SET_DATE);
+        return;
+    }
+    if (btn == BTN_OUTBOX && scr == SCR_DATE) {
+        date_done();
+        return;
+    }
+    if (btn == BTN_HOME && scr == SCR_TZ) {
+        back_to_setting(SET_TZ);
+        return;
+    }
     if (btn == BTN_HOME && scr == SCR_JOIN) {
         scr = SCR_WIFI;
+        return;
+    }
+    if (btn == BTN_HOME && scr == SCR_PICK) {
+        back_to_pick();
+        return;
+    }
+    if (btn == BTN_HOME && scr == SCR_DRIVE && drive_dir[0]) {
+        drive_up();
+        return;
+    }
+    if (btn == BTN_HOME && scr == SCR_DRIVE_FILE) {
+        scr = SCR_DRIVE;
+        list = pick_list;
+        ui_list_set_count(&list, nfiles);
+        return;
+    }
+    if (btn == BTN_OUTBOX && scr == SCR_PICK) {
         return;
     }
     if (btn == BTN_HOME) {
@@ -1039,7 +1316,11 @@ static void on_input(const input_event *ev)
         return;
     }
     if (btn == BTN_OUTBOX) {
-        open_outbox();
+        if (scr == SCR_OUTBOX) {
+            open_inbox();
+        } else {
+            open_outbox();
+        }
         return;
     }
     if (btn == BTN_SETTINGS) {
@@ -1052,21 +1333,56 @@ static void on_input(const input_event *ev)
     }
     switch (scr) {
     case SCR_STATUS:
-        // A press only: a turn mustn't take the drive from the computer.
-        if (press) {
+        // A turn changes page (never touching the drive), a press opens the
+        // inbox from any page.
+        if (step) {
+            int p = page + ev->value;
+            page = p < 0 ? 0 : p >= PAGES ? PAGES - 1 : p;
+            if (page == PAGE_DRIVE) {
+                count_files();
+                counted_at = now_ms();
+            }
+        } else if (press && page == PAGE_NET && wifi_ip()) {
+            qr_full = true;
+        } else if (press && page == PAGE_DRIVE && usbhost_mode() == USB_MODE_DRIVE) {
+            open_drive();
+        } else if (press) {
             open_inbox();
         }
         break;
     case SCR_INBOX:
         if (step) {
             ui_list_move(&list, ev->value);
+        } else if (press) {
+            inbox_to_drive();
+        }
+        break;
+    case SCR_DRIVE:
+        if (step) {
+            ui_list_move(&list, ev->value);
+        } else if (press) {
+            press_drive();
+        }
+        break;
+    case SCR_DRIVE_FILE:
+        if (step) {
+            ui_list_move(&list, ev->value);
+        } else if (press) {
+            press_drive_file();
         }
         break;
     case SCR_OUTBOX:
         if (step) {
             ui_list_move(&list, ev->value);
         } else if (press) {
-            start_beam();
+            pick_file();
+        }
+        break;
+    case SCR_PICK:
+        if (step) {
+            ui_list_move(&list, ev->value);
+        } else if (press) {
+            press_pick();
         }
         break;
     case SCR_SETTINGS:
@@ -1077,7 +1393,12 @@ static void on_input(const input_event *ev)
         }
         break;
     case SCR_INFO:
-        if (press) {
+        if (step) {
+            // Scrolls, with no highlight.
+            int t = list.top + ev->value;
+            int max = UI_INFO_ROWS - LIST_ROWS;
+            list.top = t < 0 ? 0 : t > max ? max : t;
+        } else if (press) {
             open_settings();
         }
         break;
@@ -1086,6 +1407,20 @@ static void on_input(const input_event *ev)
             ui_list_move(&list, ev->value);
         } else if (press) {
             open_settings();
+        }
+        break;
+    case SCR_DATE:
+        if (step) {
+            ui_dt_turn(&dt, ev->value);
+        } else if (press) {
+            ui_dt_next(&dt);
+        }
+        break;
+    case SCR_TZ:
+        if (step) {
+            ui_list_move(&list, ev->value);
+        } else if (press) {
+            press_tz();
         }
         break;
     case SCR_WIFI:
@@ -1098,6 +1433,7 @@ static void on_input(const input_event *ev)
     case SCR_JOIN:
         if (press && join_st == JOIN_UP) {
             scr = SCR_STATUS;
+            page = PAGE_NOW;
         } else if (press && join_st == JOIN_FAILED) {
             if (join_secured) {
                 open_entry(false);
@@ -1107,14 +1443,87 @@ static void on_input(const input_event *ev)
         }
         break;
     case SCR_BEAM:
-        // Once the result is up a press goes back to the list.
-        if (press && us.beam_done_id == beam_my_id) {
-            open_outbox();
-        }
+        // The result shows as a note over the outbox (see activity).
         break;
     default:
         break;
     }
+}
+
+// Once a second: the call's throughput, a beam's speed, file counts for
+// the storage page.
+static void tick_second(uint32_t now)
+{
+    if (us.call_active) {
+        pppserver_state ps;
+        pppserver_status(&ps);
+        bbs_state bs;
+        bbs_status(&bs);
+        ui_hist_tick(&hist, bs.connected ? bs.bytes_in + bs.bytes_out
+                     : ps.bytes_in + ps.bytes_out);
+    }
+    if (us.beaming) {
+        if (rate_recv || rate_starts != us.beam_starts) {
+            rate_recv = false;
+            rate_starts = us.beam_starts;
+            ui_rate_reset(&rate);
+        }
+        ui_rate_add(&rate, now, us.beam_done);
+    } else if (us.receiving) {
+        if (!rate_recv) {
+            rate_recv = true;
+            ui_rate_reset(&rate);
+        }
+        ui_rate_add(&rate, now, us.recv_bytes);
+    }
+    if (scr == SCR_STATUS && page == PAGE_DRIVE && now - counted_at >= COUNT_MS) {
+        counted_at = now;
+        count_files();
+    }
+}
+
+// Starts, ends and events from the other tasks: the call's clock, notes,
+// and the beam screen going back to the outbox with its result.
+static bool activity(uint32_t now)
+{
+    bool dirty = false;
+    if (us.call_active != call_was) {
+        call_was = us.call_active;
+        if (call_was) {
+            call_at = now;
+            ui_hist_reset(&hist);
+        }
+        dirty = true;
+    }
+    if (!us.beaming && !us.receiving && rate.count) {
+        ui_rate_reset(&rate);
+    }
+    if (us.last_seq != last_seen) {
+        last_seen = us.last_seq;
+        if (mode == UI_SCREEN_ON) {
+            show_note(us.last);
+        }
+        dirty = true;
+    }
+    bool up = wifi_ip() != 0;
+    if (up != wifi_was_up) {
+        wifi_was_up = up;
+        // The join screen says so itself.
+        if (up && mode == UI_SCREEN_ON && scr != SCR_JOIN) {
+            show_note("Wi-Fi connected");
+        }
+        dirty = true;
+    }
+    if (scr == SCR_BEAM && us.beam_done_id == beam_my_id) {
+        // The event's note says how it went.
+        back_to_pick();
+        dirty = true;
+    }
+    if (note_on && now - note_at >= NOTE_MS) {
+        note_on = false;
+        dirty = true;
+    }
+    return dirty;
 }
 
 static void ui_task(void *arg)
@@ -1128,50 +1537,93 @@ static void ui_task(void *arg)
     }
     uis_get(&us);
     wake_seen = us.wake_seq;
-    last_input_ms = now_ms();
+    unread_seq = us.recv_seq;
+    last_seen = us.last_seq;
+    last_input_ms = (uint64_t)(esp_timer_get_time() / 1000);
     uistate prev;
     memcpy(&prev, &us, sizeof(us));   // memcpy both ways so padding compares equal
     uint32_t drawn_at = 0;
-    bool dirty = true;
+    bool dirty = true, moving = false;
     for (;;) {
         input_event ev;
         bool got = false;
+        uint32_t wait = mode == UI_SCREEN_SAVER ? SAVER_FRAME_MS : FAST_MS;
         if (have_input) {
-            got = input_get(&ev, pdMS_TO_TICKS(100));
+            got = input_get(&ev, pdMS_TO_TICKS(wait));
         } else {
-            vTaskDelay(pdMS_TO_TICKS(100));
+            vTaskDelay(pdMS_TO_TICKS(wait));
         }
-        uint32_t now = now_ms();
+        uint64_t now64 = (uint64_t)(esp_timer_get_time() / 1000);
+        uint32_t now = (uint32_t)now64;
         uis_get(&us);
+        if (us.recv_seq != unread_seq) {
+            unread_seq = us.recv_seq;
+            unread = true;
+        }
         bool acts = got && (ev.type == INPUT_ENC_STEP || ev.type == INPUT_ENC_DOWN ||
                             ev.type == INPUT_BTN_DOWN);
         if (acts) {
-            last_input_ms = now;
-            if (asleep) {
-                // The first input only wakes the screen.
-                asleep = false;
-                display_power(true);
-            } else {
+            last_input_ms = now64;
+            if (ui_input_swallowed(mode)) {
+                // With the saver up or the screen off, the first input only
+                // brings the screen back as it was; the rest of a spin or a
+                // bounce in the next UI_WAKE_IGNORE_MS goes too. Neither
+                // counts as seeing an unread file.
+                woke = true;
+                woke_at = now64;
+            } else if (!(woke && ui_wake_ignored(now64, woke_at))) {
+                woke = false;
+                uis_input();
+                unread = false;
                 on_input(&ev);
             }
             dirty = true;
         }
         if (us.wake_seq != wake_seen) {
             wake_seen = us.wake_seq;
-            last_input_ms = now;
-            if (asleep) {
-                asleep = false;
-                display_power(true);
+            last_input_ms = now64;
+            if (mode != UI_SCREEN_ON) {
                 if (scr == SCR_TEXT || scr == SCR_CONFIRM) {
                     ui_text_clear(&entry);
                 }
                 scr = SCR_STATUS;
                 dirty = true;
             }
+            if (scr == SCR_STATUS) {
+                page = PAGE_NOW;
+                dirty = true;
+            }
         }
         // A beam in either direction keeps the screen on.
         if (us.beaming || us.receiving) {
-            last_input_ms = now;
+            last_input_ms = now64;
+        }
+        ui_screen_mode m = oled ? ui_screen_mode_at(now64, last_input_ms, saver_style != SAVER_OFF,
+                                                    saver_secs, timeout_min)
+                                : UI_SCREEN_ON;
+        if (m != mode) {
+            if (m == UI_SCREEN_OFF) {
+                display_power(false);
+            } else if (mode == UI_SCREEN_OFF) {
+                display_power(true);
+            }
+            if (m == UI_SCREEN_SAVER) {
+                saver_init(&sv, saver_style, esp_random());
+                saver_ms = now;
+                saver_landed = 0;
+            }
+            if (m != UI_SCREEN_ON) {
+                note_on = false;
+            }
+            mode = m;
+            dirty = true;
+        }
+        if (now - tick_at >= 1000) {
+            tick_at = now;
+            tick_second(now);
+        }
+        if (activity(now)) {
+            dirty = true;
         }
         // A file saved while the inbox is open: list it again.
         if (us.recv_seq != recv_seen && scr == SCR_INBOX) {
@@ -1184,25 +1636,45 @@ static void ui_task(void *arg)
         if (join_tick()) {
             dirty = true;
         }
-        if (scr == SCR_MESSAGE && now - msg_at >= MSG_MS) {
-            scr = back_to;
+        if (pick_tick()) {
             dirty = true;
         }
-        if (!oled) {
+        if (drive_tick()) {
+            dirty = true;
+        }
+        // Only while the setup screens show, so the Wi-Fi-down blink isn't
+        // held off by a setup screen left under the saver or a dark screen.
+        bool wifi_setup = mode == UI_SCREEN_ON &&
+                          (scr == SCR_WIFI || scr == SCR_JOIN || (scr == SCR_TEXT && !entry_web));
+        bool screen_on = oled && mode != UI_SCREEN_OFF;
+        bool saver_on = oled && mode == UI_SCREEN_SAVER;
+        if (screen_on != led_screen_on || saver_on != led_saver_on ||
+            wifi_setup != led_wifi_setup) {
+            led_screen_on = screen_on;
+            led_saver_on = saver_on;
+            led_wifi_setup = wifi_setup;
+            uis_screen(led_screen_on, led_saver_on, led_wifi_setup);
+        }
+        if (!oled || mode == UI_SCREEN_OFF) {
             continue;
         }
-        if (!asleep && ui_sleep_due(now, last_input_ms, timeout_min)) {
-            asleep = true;
-            display_power(false);
+        if (mode == UI_SCREEN_SAVER) {
+            if (dirty || now - drawn_at >= SAVER_FRAME_MS) {
+                saver_step(&sv, now - saver_ms);
+                saver_ms = now;
+                for (; saver_landed != sv.landings; saver_landed++) {
+                    uis_landing();
+                }
+                draw_view();
+                drawn_at = now;
+                memcpy(&prev, &us, sizeof(us));
+                dirty = false;
+            }
             continue;
         }
-        if (asleep) {
-            continue;
-        }
-        bool changed = memcmp(&us, &prev, sizeof(us)) != 0 ||
-                       (scr == SCR_JOIN && join_st == JOIN_WAIT);
+        bool changed = memcmp(&us, &prev, sizeof(us)) != 0 || moving;
         if (dirty || (changed && now - drawn_at >= FAST_MS) || now - drawn_at >= SLOW_MS) {
-            draw();
+            moving = draw_view();
             drawn_at = now;
             memcpy(&prev, &us, sizeof(us));
             dirty = false;

@@ -584,6 +584,15 @@ bool wifi_connected(void)
     return atomic_load(&connected);
 }
 
+int wifi_rssi(void)
+{
+    wifi_ap_record_t ap;
+    if (!atomic_load(&connected) || esp_wifi_sta_get_ap_info(&ap) != ESP_OK) {
+        return 0;
+    }
+    return ap.rssi;
+}
+
 void wifi_print(void)
 {
     if (!atomic_load(&have_net)) {

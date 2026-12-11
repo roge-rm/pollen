@@ -41,17 +41,37 @@ The battery goes through the charge/boost board and power switch into the S3 boa
 
 ## Screen and buttons
 
-The home screen shows the time, Wi-Fi, the IR link, a dial-up call, who has the USB drive, free space and the last thing that happened, like "Got memo.txt".
+A bar along the top shows Wi-Fi signal, the IR link (waves while data is moving), a call to the internet or a BBS, who has the USB drive and the time. Each button's job on the current screen is shown in its corner, and a corner with no label does nothing there.
 
-- Encoder: turn to move through a list, press to pick. On the home screen, press it for the inbox.
-- Top left: back to the home screen.
-- Top right: the outbox. Pick a file to beam it to the PDA in front of Pollen.
-- Bottom left: settings (Wi-Fi, forget Wi-Fi, time zone, web password, phone book, screen timeout, contrast, format storage, info).
-- Bottom right: cancel a beam or hang up a call. Press the encoder to confirm, anything else backs out.
+Turn the encoder on the home screen to change page; the dots at the bottom show which one:
+- Now: a big clock, the date and the Wi-Fi network and address. While a file is beaming either way it shows the file, a progress bar, the speed and the time left. During a call it shows the PDA's name (or the BBS), how long it's been online, bytes in and out and a graph of the last minute.
+- Network: a QR code of Pollen's web pages for your phone, with the address and pollen.local beside it.
+- Storage: free space, how many files are in the inbox and outbox, and who has the drive. In Flash drive mode it shows the stick's free space instead, and pressing the encoder opens the stick.
+
+Press the encoder on any home page for the inbox. When something happens, like "Got memo.txt", "Sent Vexed.prc" or "Wi-Fi connected", a note pops up for 3 seconds. Any button or turn closes it and does nothing else.
+
+- Encoder: turn to move through a list, press to pick.
+- Top left: back to the home screen (back a step on the Wi-Fi and beam screens).
+- Top right: the outbox, or the inbox from the outbox. Pick a file and Pollen looks for PDAs in front of it, then lists them by name. Pick one to beam to it, or search again.
+- Bottom left: settings (Wi-Fi, forget Wi-Fi, time zone, date and time, web password, phone book, screensaver, saver after, screen timeout, contrast, LED, USB mode, save beams to, format storage, info).
+- Bottom right: stop a beam or hang up a call. Press the encoder to confirm, anything else backs out.
 
 Typing a password or network name: turn the encoder to a character and press to add it. Bottom left deletes, bottom right changes between lower case, upper case, digits and symbols (the next set is shown in the corner), top right is done and top left cancels.
 
-The screen goes off after 2 minutes with nothing pressed (change it in settings). The first press only wakes it. A beam or a call coming in wakes it too.
+After a minute with nothing pressed a screensaver comes on: Pollen (drifting grains with the time now and then), Clock (the time bouncing around) or Waves (rings from an IR icon with the time under it), or Off. Pick it and how long it waits in settings. A call or an unread file shows as a small icon in it. The screen goes off after 2 minutes with nothing pressed, and if that's sooner than the saver the saver is skipped. Either way the first press only brings the screen back as it was. A beam or a call coming in wakes it too.
+
+To see every screen on a computer, `make -C firmware/s3/preview` draws them to PNG files with the same code the device uses (needs libpng).
+
+## Status light
+
+The RGB LED on GPIO 48 is a calm status light, dim on purpose. Settings > LED is Off, Dim (the default) or Normal.
+
+- Slow blue pulse: a beam is running, either way. When it ends, one green flash if it worked or one red flash if it failed.
+- Steady amber: a call is up (PPP or BBS), with a brief brighter flicker when data moves.
+- Short green blink every 3 seconds: a file arrived. It stops when you use the encoder or a button.
+- Short red blink every 5 seconds: a saved Wi-Fi network has been down for over 30 seconds. Not shown while you're scanning or joining on the screen.
+- While the screensaver runs, a very dim glow drifting from amber to green to blue over about a minute, with a soft pulse when a grain lands on the Pollen saver.
+- Otherwise off. The blinks only show while the screen is off or the saver is on. Between 23:00 and 07:00 local time (once the clock is set) the LED stays off.
 
 ## USB drive
 
@@ -60,6 +80,17 @@ Plug the S3's own USB port (the one wired to GPIO 19 and 20, not the CH343 one) 
 Pollen and the computer take turns with the drive. While Pollen receives or sends a beam, or runs a console command that reads files, the drive goes away from the computer for a moment and comes back a second after, with any new file in `inbox`. If the computer is still copying a file when a beam starts, Pollen waits for it to finish, up to 10 seconds.
 
 If the drive isn't formatted, the computer can format it, or type `format yes` on the console.
+
+## Flash drives
+
+The same USB port can read a USB stick instead. Settings > USB mode is Computer (the USB drive above, the default) or Drive, and it changes on a restart, which Pollen offers to do. On the console it's `usbmode computer` or `usbmode drive`, then restart. In Drive mode the computer can't see Pollen's storage.
+
+- Sticks formatted FAT32 or exFAT (FAT16 works too). Plug it in or pull it out at any time; a beam from it that's cut off just fails.
+- Press the encoder on the Storage page to look through the stick. Pick a file to beam it to a PDA or copy it to the outbox. Pressing the encoder on a file in the inbox copies it to `Pollen/inbox` on the stick.
+- Settings > Save beams to: Pollen or Drive. With Drive, files a PDA beams land in `Pollen/inbox` on the stick, or in Pollen's own inbox when no stick is in.
+- `send /usb/some/file.prc` on the console beams a file from the stick.
+
+The port only gives the stick power once the USB-OTG pads on the bottom of the board are bridged with solder. Leave the IN-OUT pads on the top open. Without the bridge Pollen just shows no flash drive. You also need a USB OTG adapter for the stick.
 
 ## Internet
 
@@ -77,7 +108,9 @@ wifi CafeWiFi ""
 
 Put quotes around a name or password with spaces, and use `""` for an open network. Pollen saves it and joins it again after a restart. `wifi` on its own shows the state, address and signal; `wifi off` forgets the network. The password is never shown on the console.
 
-Pollen sets its clock from the internet once it's on Wi-Fi, so beamed files get the right date. Set your time zone with `tz` and a POSIX TZ string, e.g. `tz EST5EDT,M3.2.0,M11.1.0` for Toronto or `tz PST8PDT,M3.2.0,M11.1.0` for Vancouver. The default is UTC.
+Pollen sets its clock from the internet once it's on Wi-Fi, so beamed files get the right date. Pick your time zone in Settings > Time zone; the list has the Canadian and US zones, UTC, the UK, Central and Eastern Europe, India, China, Japan, Sydney and New Zealand, with a tick on the one in use. The default is UTC. For anywhere else, use `tz` on the console with a POSIX TZ string, e.g. `tz EST5EDT,M3.2.0,M11.1.0` for Toronto, and the list shows it as Custom.
+
+Without Wi-Fi, set the clock in Settings > Date & time. Turn the encoder to change the highlighted field, press for the next one and press Done to set it, in your time zone. Back leaves it as it was. The internet time replaces it once Wi-Fi connects.
 
 On the Palm:
 
@@ -119,7 +152,7 @@ Wi-Fi can't use the pages until a web password is set, 4 to 64 characters. Set i
 - Wi-Fi: scan, pick a network or type one, and join. As on the screen, a new network is only saved once it works; reload the page to see how it went. Forget the saved one.
 - Time: type a POSIX TZ string or pick a common one.
 - Phone: the phone book, add, replace or delete an entry, and strict on or off.
-- Files: the inbox and outbox with size and date. Tap a name to download it, Delete to delete it (it asks first), or upload a file to the outbox, up to the free space. A name that's taken gets `-1` and so on.
+- Files: the inbox and outbox with size and date. Tap a name to download it, Delete to delete it (it asks first), or upload a file to the outbox, up to the free space. A name that's taken gets `-1` and so on. In Drive mode the flash drive is listed too: tap a folder to open it, a name to download it, or To outbox to copy it to the outbox.
 - Password: set or turn off the web password.
 
 The file pages take the drive from the computer like a beam does and give it back after. If the computer is writing to it for more than a few seconds the page says to try again.

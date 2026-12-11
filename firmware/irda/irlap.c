@@ -345,6 +345,8 @@ static void apply_qos(irlap *l, const params *peer, uint8_t baud_mask, uint8_t d
     unsigned bofs = x < 0 ? 12 : bofs_tab[x];
     l->qos.tx_xbofs = (uint8_t)(bofs * l->qos.baud / 115200);
     l->qos.tx_window = 1;
+    int w = highest_bit(peer->window & 0x7f);
+    l->qos.peer_window = (uint8_t)(w < 0 ? 1 : w + 1);
     l->qos.rx_data_size = l->cfg.data_size;
 
     int s = highest_bit(peer->data_size & 0x3f);

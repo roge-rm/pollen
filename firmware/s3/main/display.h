@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// SSD1306 128x64 OLED on I2C. Draws into a 1 KB framebuffer that display_flush
-// sends in one transfer. Text is a 6x8 cell font, 21 columns by 8 rows.
+// SSD1306 128x64 OLED on I2C: the panel side. Drawing is in gfx.h;
+// display_flush sends gfx_fb in one transfer. display_text and
+// display_invert_row draw on a grid of 6x8 cells, 21 columns by 8 rows.
 // Call from one task only; the bus is used by nothing else.
 #ifndef DISPLAY_H
 #define DISPLAY_H

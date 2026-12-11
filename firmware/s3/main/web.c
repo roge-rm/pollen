@@ -30,6 +30,9 @@
 #include "bbs.h"
 #include "uistate.h"
 #include "uimodel.h"
+#include "tzlist.h"
+#include "usbhost.h"
+#include "usbfiles.h"
 
 static const char *TAG = "web";
 
@@ -397,14 +400,29 @@ static const char *folder_path(const char *d)
     return NULL;
 }
 
-// d and n from a query or form: the folder and a plain name in it. Fills
-// mem->path. False after sending an error page.
+// A path on the flash drive (usbfiles.h): not the root, and fits.
+static bool drive_rel_ok(const char *rel)
+{
+    return rel[0] && upath_ok(rel) && strlen(rel) + sizeof(USBHOST_BASE) + 1 < PATH_MAX_LEN;
+}
+
+// d and n from a query or form: the folder and a plain name in it, or for
+// d=usb a path on the flash drive. Fills mem->path. False after sending an
+// error page.
 static bool file_arg(httpd_req_t *req, const char *src, char *name, esp_err_t *ret)
 {
     char d[8];
     const char *dir = NULL;
     if (web_form_get(src, "d", d, sizeof(d))) {
         dir = folder_path(d);
+        if (strcmp(d, "usb") == 0) {
+            if (!web_form_get(src, "n", name, WEB_NAME_MAX) || !drive_rel_ok(name)) {
+                *ret = message_page(req, "400 Bad Request", "No such file", "That isn't a file on the drive.", "/files");
+                return false;
+            }
+            snprintf(mem->path, sizeof(mem->path), USBHOST_BASE "/%s", name);
+            return true;
+        }
     }
     if (!dir || !web_form_get(src, "n", name, WEB_NAME_MAX) || !web_name_ok(name)) {
         *ret = message_page(req, "400 Bad Request", "No such file", "That isn't a file Pollen has.", "/files");
@@ -505,8 +523,8 @@ static esp_err_t status_get(httpd_req_t *req)
     }
     pf("</td></tr>");
 
-    pf("<tr><td>Drive</td><td>%s", ss.host_has ? "with the computer" : ss.owned ? "with Pollen" :
-                                                                         "changing hands");
+    pf("<tr><td>Drive</td><td>%s", ss.host_has ? "computer" : !ss.host ? "not plugged in"
+                                   : ss.owned ? "Pollen" : "switching");
     if (ss.owned && !ss.available) {
         pf(", not formatted");
     }
@@ -662,24 +680,6 @@ static esp_err_t wifi_forget_h(httpd_req_t *req)
 
 // --- Time zone ---
 
-static const struct {
-    const char *label, *tz;
-} zones[] = {
-    {"UTC", "UTC0"},
-    {"Newfoundland", "NST3:30NDT,M3.2.0,M11.1.0"},
-    {"Atlantic", "AST4ADT,M3.2.0,M11.1.0"},
-    {"Eastern", "EST5EDT,M3.2.0,M11.1.0"},
-    {"Central", "CST6CDT,M3.2.0,M11.1.0"},
-    {"Saskatchewan", "CST6"},
-    {"Mountain", "MST7MDT,M3.2.0,M11.1.0"},
-    {"Mountain, no DST", "MST7"},
-    {"Pacific", "PST8PDT,M3.2.0,M11.1.0"},
-    {"UK", "GMT0BST,M3.5.0/1,M10.5.0"},
-    {"Central Europe", "CET-1CEST,M3.5.0,M10.5.0/3"},
-    {"Japan", "JST-9"},
-    {"Sydney", "AEST-10AEDT,M10.1.0,M4.1.0/3"},
-};
-
 static esp_err_t tz_page(httpd_req_t *req, const char *msg)
 {
     char cur[TZ_MAX + 1];
@@ -691,12 +691,12 @@ static esp_err_t tz_page(httpd_req_t *req, const char *msg)
     pf("POSIX TZ:<br><input type=\"text\" name=\"z\" size=\"20\" maxlength=\"%d\" value=\"", TZ_MAX);
     pe(cur);
     pf("\"><br>or:<br><select name=\"x\"><option value=\"\">(as typed)</option>");
-    for (size_t i = 0; i < sizeof(zones) / sizeof(zones[0]); i++) {
-        pf("<option value=\"%s\">%s</option>", zones[i].tz, zones[i].label);
+    for (int i = 0; i < tz_zone_count; i++) {
+        pf("<option value=\"%s\">%s</option>", tz_zones[i].posix, tz_zones[i].name);
     }
     pf("</select><br><input type=\"submit\" value=\"Set\"></form><table>");
-    for (size_t i = 0; i < sizeof(zones) / sizeof(zones[0]); i++) {
-        pf("<tr><td>%s</td><td>%s</td></tr>", zones[i].label, zones[i].tz);
+    for (int i = 0; i < tz_zone_count; i++) {
+        pf("<tr><td>%s</td><td>%s</td></tr>", tz_zones[i].name, tz_zones[i].posix);
     }
     pf("</table>");
     return page_send(req, NULL);
@@ -925,7 +925,86 @@ static void list_folder(const char *dir, const char *d, const char *title)
     pf(n ? "</table>" : "<p>Empty.</p>");
 }
 
-static esp_err_t files_page(httpd_req_t *req, const char *msg)
+// The folder rel on the flash drive ("" for its root): folders link to
+// themselves, files to a download and a copy to the outbox.
+static void list_drive(const char *rel)
+{
+    pf("<h4>Flash drive");
+    if (rel[0]) {
+        pf(": ");
+        pe(rel);
+    }
+    pf("</h4>");
+    if (!usbhost_acquire()) {
+        pf(usbhost_get_state() == USBHOST_UNREADABLE ? "<p>Can't read the drive (FAT32 or exFAT only).</p>"
+           : "<p>No drive plugged in.</p>");
+        return;
+    }
+    snprintf(mem->path, sizeof(mem->path), USBHOST_BASE "/%s", rel);
+    DIR *dp = opendir(mem->path);
+    if (!dp) {
+        usbhost_release();
+        pf("<p>Can't open it.</p>");
+        return;
+    }
+    if (rel[0]) {
+        // Up a folder.
+        char up[WEB_NAME_MAX];
+        snprintf(up, sizeof(up), "%s", rel);
+        upath_up(up);
+        pf("<p><a href=\"/files?u=");
+        pu(up);
+        pf("\">Up</a></p>");
+    }
+    int n = 0;
+    struct dirent *de;
+    char sub[WEB_NAME_MAX];
+    while ((de = readdir(dp)) && !pfull) {
+        if (udrive_hidden(de->d_name) || !upath_join(sub, sizeof(sub), rel, de->d_name) ||
+            !drive_rel_ok(sub)) {
+            continue;
+        }
+        if (de->d_type == DT_DIR) {
+            if (!n++) {
+                pf("<table>");
+            }
+            pf("<tr><td><a href=\"/files?u=");
+            pu(sub);
+            pf("\">");
+            pe(de->d_name);
+            pf("/</a></td><td></td><td></td></tr>");
+            continue;
+        }
+        struct stat st;
+        snprintf(mem->path2, sizeof(mem->path2), USBHOST_BASE "/%s", sub);
+        if (stat(mem->path2, &st) != 0 || !S_ISREG(st.st_mode)) {
+            continue;
+        }
+        if (!n++) {
+            pf("<table>");
+        }
+        char sz[16];
+        ui_fmt_size(sz, sizeof(sz), (uint64_t)(uint32_t)st.st_size);
+        pf("<tr><td><a href=\"/get?d=usb&amp;n=");
+        pu(sub);
+        pf("\">");
+        pe(de->d_name);
+        pf("</a></td><td>%s</td><td><a href=\"/cpy?n=", sz);
+        pu(sub);
+        pf("\">To outbox</a></td></tr>");
+    }
+    closedir(dp);
+    usbhost_release();
+    pf(n ? "</table>" : "<p>Empty.</p>");
+    uint32_t kb = usbhost_free_kb();
+    if (kb != UINT32_MAX) {
+        char sz[16];
+        ui_fmt_size(sz, sizeof(sz), (uint64_t)kb * 1024);
+        pf("<p>%s free on the drive</p>", sz);
+    }
+}
+
+static esp_err_t files_page_in(httpd_req_t *req, const char *msg, const char *drive_rel)
 {
     esp_err_t ret = ESP_OK;
     if (!take_drive(req, &ret)) {
@@ -936,6 +1015,9 @@ static esp_err_t files_page(httpd_req_t *req, const char *msg)
     list_folder(STORAGE_INBOX, "in", "Inbox");
     list_folder(STORAGE_OUTBOX, "out", "Outbox");
     drop_drive();
+    if (usbhost_mode() == USB_MODE_DRIVE) {
+        list_drive(drive_rel);
+    }
     pf("<h4>Upload to the outbox</h4><form method=\"post\" action=\"/up\" enctype=\"multipart/form-data\">");
     token_field();
     pf("<input type=\"file\" name=\"f\"><br><input type=\"submit\" value=\"Upload\"></form>");
@@ -946,13 +1028,24 @@ static esp_err_t files_page(httpd_req_t *req, const char *msg)
     return page_send(req, NULL);
 }
 
+static esp_err_t files_page(httpd_req_t *req, const char *msg)
+{
+    return files_page_in(req, msg, "");
+}
+
 static esp_err_t files_get_h(httpd_req_t *req)
 {
     esp_err_t ret = ESP_OK;
     if (!allowed(req, &ret)) {
         return ret;
     }
-    return files_page(req, NULL);
+    // u: a folder on the flash drive to show.
+    char rel[WEB_NAME_MAX] = "";
+    if (httpd_req_get_url_query_str(req, mem->query, QUERY_MAX) != ESP_OK ||
+        !web_form_get(mem->query, "u", rel, sizeof(rel)) || !upath_ok(rel)) {
+        rel[0] = 0;
+    }
+    return files_page_in(req, NULL, rel);
 }
 
 // Sends all of buf on the request's socket.
@@ -984,7 +1077,15 @@ static esp_err_t get_h(httpd_req_t *req)
     if (httpd_req_get_url_query_str(req, mem->query, QUERY_MAX) != ESP_OK) {
         mem->query[0] = 0;
     }
-    if (!file_arg(req, mem->query, name, &ret) || !take_drive(req, &ret)) {
+    if (!file_arg(req, mem->query, name, &ret)) {
+        return ret;
+    }
+    // From the flash drive with a hold on it, else holding Pollen's drive.
+    bool usb = strncmp(mem->path, USBHOST_BASE "/", sizeof(USBHOST_BASE)) == 0;
+    if (usb && !usbhost_acquire()) {
+        return message_page(req, "404 Not Found", "No drive", "The flash drive isn't plugged in.", "/files");
+    }
+    if (!usb && !take_drive(req, &ret)) {
         return ret;
     }
     struct stat st;
@@ -992,9 +1093,24 @@ static esp_err_t get_h(httpd_req_t *req)
     if (stat(mem->path, &st) == 0 && S_ISREG(st.st_mode)) {
         fp = fopen(mem->path, "rb");
     }
+    if (fp && usb) {
+        // IO_SIZE reads straight through (usbhost.h).
+        setvbuf(fp, NULL, _IONBF, 0);
+    }
     if (!fp) {
-        drop_drive();
+        if (usb) {
+            usbhost_release();
+        } else {
+            drop_drive();
+        }
         return message_page(req, "404 Not Found", "No such file", "That file isn't there any more.", "/files");
+    }
+    if (usb) {
+        // The name in the header is the file's own, not its folders.
+        const char *slash = strrchr(name, '/');
+        if (slash) {
+            memmove(name, slash + 1, strlen(slash + 1) + 1);
+        }
     }
     // The name goes in the header only if it's plain ASCII.
     bool plain = true;
@@ -1020,7 +1136,11 @@ static esp_err_t get_h(httpd_req_t *req)
         left -= (long)r;
     }
     fclose(fp);
-    drop_drive();
+    if (usb) {
+        usbhost_release();
+    } else {
+        drop_drive();
+    }
     ESP_LOGI(TAG, "download %s: %s", mem->path, ok ? "ok" : "stopped");
     // A short or broken reply can't be finished, so the connection goes.
     return ok ? ESP_OK : ESP_FAIL;
@@ -1040,6 +1160,9 @@ static esp_err_t del_get_h(httpd_req_t *req)
         return ret;
     }
     web_form_get(mem->query, "d", d, sizeof(d));
+    if (!folder_path(d)) {
+        return message_page(req, "400 Bad Request", "No such file", "Files on the flash drive can't be deleted here.", "/files");
+    }
     page_start("Delete", NULL);
     pf("<p>Delete ");
     pe(name);
@@ -1058,7 +1181,11 @@ static esp_err_t del_post_h(httpd_req_t *req)
     if (!changing_form(req, &ret)) {
         return ret;
     }
-    char name[WEB_NAME_MAX];
+    char name[WEB_NAME_MAX], d[8] = "";
+    web_form_get(mem->body, "d", d, sizeof(d));
+    if (!folder_path(d)) {
+        return message_page(req, "400 Bad Request", "No such file", "Files on the flash drive can't be deleted here.", "/files");
+    }
     if (!file_arg(req, mem->body, name, &ret) || !take_drive(req, &ret)) {
         return ret;
     }
@@ -1069,6 +1196,55 @@ static esp_err_t del_post_h(httpd_req_t *req)
     drop_drive();
     ESP_LOGI(TAG, "delete %s: %s", mem->path, ok ? "ok" : strerror(errno));
     return files_page(req, ok ? "Deleted." : "Couldn't delete it.");
+}
+
+// --- Copy from the flash drive ---
+
+// n: a file on the drive. Asks first, as a changing form.
+static esp_err_t cpy_get_h(httpd_req_t *req)
+{
+    esp_err_t ret = ESP_OK;
+    if (!allowed(req, &ret)) {
+        return ret;
+    }
+    char name[WEB_NAME_MAX];
+    if (httpd_req_get_url_query_str(req, mem->query, QUERY_MAX) != ESP_OK ||
+        !web_form_get(mem->query, "n", name, sizeof(name)) || !drive_rel_ok(name)) {
+        return message_page(req, "400 Bad Request", "No such file", "That isn't a file on the drive.", "/files");
+    }
+    page_start("Copy", NULL);
+    pf("<p>Copy ");
+    pe(name);
+    pf(" from the flash drive to the outbox?</p><form method=\"post\" action=\"/cpy\">");
+    token_field();
+    pf("<input type=\"hidden\" name=\"n\" value=\"");
+    pe(name);
+    pf("\"><input type=\"submit\" value=\"Copy\"></form><p><a href=\"/files\">Cancel</a></p>");
+    return page_send(req, NULL);
+}
+
+static esp_err_t cpy_post_h(httpd_req_t *req)
+{
+    esp_err_t ret = ESP_OK;
+    if (!changing_form(req, &ret)) {
+        return ret;
+    }
+    char name[WEB_NAME_MAX], made[WEB_NAME_MAX];
+    if (!web_form_get(mem->body, "n", name, sizeof(name)) || !drive_rel_ok(name)) {
+        return message_page(req, "400 Bad Request", "No such file", "That isn't a file on the drive.", "/files");
+    }
+    snprintf(mem->path2, sizeof(mem->path2), USBHOST_BASE "/%s", name);
+    if (!take_drive(req, &ret)) {
+        return ret;
+    }
+    bool ok = false;
+    if (usbhost_acquire()) {
+        ok = usbhost_copy(mem->path2, STORAGE_OUTBOX, made, sizeof(made));
+        usbhost_release();
+        storage_refresh_free();
+    }
+    drop_drive();
+    return files_page(req, ok ? "Copied to the outbox." : "Couldn't copy it.");
 }
 
 // --- Upload ---
@@ -1346,7 +1522,7 @@ void web_start(void)
     cfg.task_priority = 3;
     cfg.core_id = 0;               // away from the irda task on core 1
     cfg.max_open_sockets = 4;
-    cfg.max_uri_handlers = 20;
+    cfg.max_uri_handlers = 22;
     cfg.lru_purge_enable = true;
     cfg.recv_wait_timeout = 10;    // PPP over IR is slow
     cfg.send_wait_timeout = 10;
@@ -1376,6 +1552,8 @@ void web_start(void)
         {"/del", HTTP_GET, del_get_h},
         {"/del", HTTP_POST, del_post_h},
         {"/up", HTTP_POST, up_h},
+        {"/cpy", HTTP_GET, cpy_get_h},
+        {"/cpy", HTTP_POST, cpy_post_h},
         {"/pass", HTTP_GET, pass_get_h},
         {"/pass", HTTP_POST, pass_post_h},
     };

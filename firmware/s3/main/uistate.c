@@ -83,10 +83,10 @@ void uis_received(const char *name)
     LOCKED(memcpy(st.last, text, sizeof(text)); st.last_seq++; st.recv_seq++);
 }
 
-void uis_receive_begin(const char *name)
+void uis_receive_begin(const char *name, uint32_t total)
 {
     LOCKED(st.receiving = true; copy(st.recv_name, sizeof(st.recv_name), name);
-           st.recv_bytes = 0);
+           st.recv_bytes = 0; st.recv_total = total);
 }
 
 void uis_receive_bytes(uint32_t n)
@@ -108,6 +108,40 @@ void uis_frames(uint32_t good, uint32_t bad_fcs, uint32_t overrun, uint32_t abor
 void uis_wake(void)
 {
     LOCKED(st.wake_seq++);
+}
+
+void uis_screen(bool on, bool saver, bool wifi_setup)
+{
+    LOCKED(st.screen_on = on; st.saver_on = saver; st.wifi_setup = wifi_setup);
+}
+
+void uis_landing(void)
+{
+    LOCKED(st.saver_landings++);
+}
+
+void uis_input(void)
+{
+    LOCKED(st.input_seq++);
+}
+
+void uis_found(uint32_t id, const irlap_device *devs, int n, bool busy)
+{
+    // Copied outside the lock, then in at once.
+    uis_device found[UIS_FOUND_MAX];
+    if (n > UIS_FOUND_MAX) {
+        n = UIS_FOUND_MAX;
+    }
+    if (n < 0) {
+        n = 0;
+    }
+    memset(found, 0, sizeof(found));
+    for (int i = 0; i < n; i++) {
+        found[i].addr = devs[i].addr;
+        copy(found[i].nick, sizeof(found[i].nick), devs[i].nickname);
+    }
+    LOCKED(memcpy(st.found, found, sizeof(found)); st.found_n = (uint8_t)n;
+           st.found_busy = busy; st.found_id = id);
 }
 
 void uis_event(const char *fmt, ...)

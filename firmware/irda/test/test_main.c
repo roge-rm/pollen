@@ -24,6 +24,12 @@ int main(void)
     test_phonebook();
     test_telnet();
     test_webform();
+    test_gfx();
+    test_qr();
+    test_tzlist();
+    test_led();
+    test_saver();
+    test_usbfiles();
     printf("%d checks, %d failed\n", check_count, check_failures);
     return check_failures ? 1 : 0;
 }

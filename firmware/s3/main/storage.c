@@ -27,6 +27,7 @@
 #include "usbdrive.h"
 #include "uistate.h"
 #include "phonefile.h"
+#include "usbhost.h"
 
 static const char *TAG = "storage";
 
@@ -82,6 +83,7 @@ static atomic_bool end_lost;       // the close couldn't be queued; the Put fail
 // Free space in KB as of the last mount or Put, UINT32_MAX if not known.
 // Written by the storage task (and storage_init before it starts).
 static atomic_uint free_kb = UINT32_MAX;
+static atomic_uint total_kb = UINT32_MAX;
 
 // --- File names ---
 
@@ -100,11 +102,11 @@ static const char *unnamed(const char *type)
     return "unnamed";
 }
 
-// Makes inbox/name, or inbox/base-N.ext if that's taken. False if none free.
-static bool unique_path(const char *name, char *path, size_t size)
+// Makes dir/name, or dir/base-N.ext if that's taken. False if none free.
+static bool unique_path(const char *dir, const char *name, char *path, size_t size)
 {
     struct stat st;
-    snprintf(path, size, STORAGE_INBOX "/%s", name);
+    snprintf(path, size, "%s/%s", dir, name);
     if (stat(path, &st) != 0) {
         return true;
     }
@@ -112,7 +114,7 @@ static bool unique_path(const char *name, char *path, size_t size)
     size_t base = dot && dot != name ? (size_t)(dot - name) : strlen(name);
     const char *ext = name + base;
     for (int i = 1; i < 1000; i++) {
-        snprintf(path, size, STORAGE_INBOX "/%.*s-%d%s", (int)base, name, i, ext);
+        snprintf(path, size, "%s/%.*s-%d%s", dir, (int)base, name, i, ext);
         if (stat(path, &st) != 0) {
             return true;
         }
@@ -190,10 +192,13 @@ static void after_mount(void)
     mkdir(STORAGE_OUTBOX, 0775);
     unlink(TEMP_PATH);
     unlink(STORAGE_UPLOAD_TEMP);
+    usbhost_clean_copies(STORAGE_OUTBOX);
+    usbhost_clean_copies(STORAGE_INBOX);
     phonefile_reload();
     uint64_t total = 0, free_bytes = 0;
     esp_vfs_fat_info(STORAGE_BASE, &total, &free_bytes);
     atomic_store(&free_kb, (uint32_t)(free_bytes / 1024));
+    atomic_store(&total_kb, (uint32_t)(total / 1024));
     ESP_LOGI(TAG, "mounted %s, %llu KB free of %llu KB", STORAGE_BASE,
              (unsigned long long)free_bytes / 1024, (unsigned long long)total / 1024);
 }
@@ -234,7 +239,8 @@ static FRESULT mkfs(void)
     FRESULT fr = FR_NOT_ENOUGH_CORE;
     if (work) {
         MKFS_PARM opt = {
-            .fmt = FM_ANY | FM_SFD,
+            // FAT only: exFAT is on for flash drives (ffconf_exfat.h).
+            .fmt = FM_FAT | FM_FAT32 | FM_SFD,
             .n_fat = 2,
             .au_size = 4096,
         };
@@ -394,7 +400,28 @@ static int errno_code(void)
     return errno == ENOSPC ? OBEX_RSP_DATABASE_FULL : OBEX_RSP_INTERNAL_ERROR;
 }
 
-// Each Put is written to TEMP_PATH and renamed into inbox/ on a good close.
+// Where the Put under way is going: Pollen's inbox, or the flash drive's
+// (holding the drive) when beams are saved there.
+static bool to_drive;
+static const char *put_dir = STORAGE_INBOX;
+static const char *put_temp = TEMP_PATH;
+
+// Drops a Put's file that won't be kept, and the drive's hold.
+static void drop_file(FILE **fp)
+{
+    if (*fp) {
+        fclose(*fp);
+        unlink(put_temp);
+        *fp = NULL;
+    }
+    if (to_drive) {
+        to_drive = false;
+        usbhost_release();
+    }
+}
+
+// Each Put is written to a temp file and renamed into the inbox on a good
+// close.
 static void storage_task(void *arg)
 {
     FILE *fp = NULL;
@@ -404,11 +431,10 @@ static void storage_task(void *arg)
     int64_t started = 0;
     msg m;
     for (;;) {
-        if (fp && atomic_load(&end_lost)) {
-            // The close never reached us, so end the file here.
-            fclose(fp);
-            unlink(TEMP_PATH);
-            fp = NULL;
+        if ((fp || to_drive) && atomic_load(&end_lost)) {
+            // The close never reached us, so end the file and drop the
+            // drive's hold here.
+            drop_file(&fp);
         }
         ownership_step(fp != NULL);
         if (xQueueReceive(work_q, &m, pdMS_TO_TICKS(50)) != pdTRUE) {
@@ -419,17 +445,22 @@ static void storage_task(void *arg)
             snprintf(name, sizeof(name), "%s", (const char *)m.buf);
             snprintf(type, sizeof(type), "%s", (const char *)m.buf + strlen((const char *)m.buf) + 1);
             xQueueSend(free_q, &m.buf, portMAX_DELAY);
-            if (fp) {
-                // The last Put's close never came.
-                fclose(fp);
-                unlink(TEMP_PATH);
-            }
-            fp = NULL;
+            // The last Put's close never came.
+            drop_file(&fp);
             failed = false;
             size = 0;
             started = esp_timer_get_time();
+            to_drive = save_to_drive(usbhost_mode(), usbhost_save_to(), usbhost_mounted()) &&
+                       usbhost_acquire();
+            if (to_drive && !usbhost_make_inbox()) {
+                ESP_LOGW(TAG, "can't make %s, saving to Pollen", USBHOST_INBOX);
+                usbhost_release();
+                to_drive = false;
+            }
+            put_dir = to_drive ? USBHOST_INBOX : STORAGE_INBOX;
+            put_temp = to_drive ? USBHOST_INBOX "/.receiving.part" : TEMP_PATH;
             uint64_t total = 0, free_bytes = 0;
-            if (m.length > 0 && esp_vfs_fat_info(STORAGE_BASE, &total, &free_bytes) == ESP_OK
+            if (m.length > 0 && esp_vfs_fat_info(to_drive ? USBHOST_BASE : STORAGE_BASE, &total, &free_bytes) == ESP_OK
                 && (uint64_t)m.length + 16384 > free_bytes) {
                 ESP_LOGW(TAG, "\"%s\" is %lld bytes, %llu free", name, (long long)m.length,
                          (unsigned long long)free_bytes);
@@ -437,9 +468,14 @@ static void storage_task(void *arg)
                 failed = true;
                 break;
             }
-            fp = fopen(TEMP_PATH, "wb");
+            fp = fopen(put_temp, "wb");
+            if (fp && to_drive) {
+                // BUF_SIZE writes straight through, so no USB transfer is
+                // bigger (usbhost.h).
+                setvbuf(fp, NULL, _IONBF, 0);
+            }
             if (!fp) {
-                ESP_LOGE(TAG, "can't create %s: %s", TEMP_PATH, strerror(errno));
+                ESP_LOGE(TAG, "can't create %s: %s", put_temp, strerror(errno));
                 fail(m.id, errno_code());
                 failed = true;
             }
@@ -447,7 +483,7 @@ static void storage_task(void *arg)
         }
         case MSG_DATA:
             if (fp && !failed && fwrite(m.buf, 1, m.len, fp) != m.len) {
-                ESP_LOGE(TAG, "writing %s: %s", TEMP_PATH, strerror(errno));
+                ESP_LOGE(TAG, "writing %s: %s", put_temp, strerror(errno));
                 fail(m.id, errno_code());
                 failed = true;
             }
@@ -466,7 +502,7 @@ static void storage_task(void *arg)
             path[0] = 0;
             if (fp) {
                 if (fclose(fp) != 0 && ok) {
-                    ESP_LOGE(TAG, "closing %s: %s", TEMP_PATH, strerror(errno));
+                    ESP_LOGE(TAG, "closing %s: %s", put_temp, strerror(errno));
                     fail(m.id, errno_code());
                     ok = false;
                 }
@@ -482,26 +518,32 @@ static void storage_task(void *arg)
                 if (!safe[0]) {
                     snprintf(safe, sizeof(safe), "%s", unnamed(type));
                 }
-                if (!unique_path(safe, path, sizeof(path)) || rename(TEMP_PATH, path) != 0) {
+                if (!unique_path(put_dir, safe, path, sizeof(path)) || rename(put_temp, path) != 0) {
                     ESP_LOGE(TAG, "can't save %s: %s", path, strerror(errno));
                     fail(m.id, OBEX_RSP_INTERNAL_ERROR);
                     ok = false;
                 }
             }
             if (!ok) {
-                unlink(TEMP_PATH);
+                unlink(put_temp);
             }
             int ms = (int)((esp_timer_get_time() - started) / 1000);
             ESP_LOGI(TAG, "put \"%s\" type \"%s\", %lu bytes, %s: %s (%d ms)", name, type,
                      (unsigned long)size, ok ? path : "deleted", ok ? "ok" : "failed", ms);
             if (ok) {
-                uis_received(path + sizeof(STORAGE_INBOX));
+                uis_received(path + strlen(put_dir) + 1);
             } else {
                 uis_event("Receive failed");
             }
-            uint64_t total = 0, free_bytes = 0;
-            if (esp_vfs_fat_info(STORAGE_BASE, &total, &free_bytes) == ESP_OK) {
-                atomic_store(&free_kb, (uint32_t)(free_bytes / 1024));
+            if (to_drive) {
+                usbhost_refresh_free();
+                to_drive = false;
+                usbhost_release();
+            } else {
+                uint64_t total = 0, free_bytes = 0;
+                if (esp_vfs_fat_info(STORAGE_BASE, &total, &free_bytes) == ESP_OK) {
+                    atomic_store(&free_kb, (uint32_t)(free_bytes / 1024));
+                }
             }
             atomic_store(&done_ok, ok);
             atomic_store(&done_id, m.id);
@@ -509,10 +551,7 @@ static void storage_task(void *arg)
             break;
         }
         case MSG_FORMAT:
-            if (fp) {
-                fclose(fp);
-                fp = NULL;
-            }
+            drop_file(&fp);
             ESP_LOGW(TAG, "formatting storage, everything on it goes");
             if (format()) {
                 after_mount();
@@ -681,6 +720,11 @@ uint32_t storage_free_kb(void)
     return atomic_load(&free_kb);
 }
 
+uint32_t storage_total_kb(void)
+{
+    return atomic_load(&total_kb);
+}
+
 void storage_refresh_free(void)
 {
     uint64_t total = 0, free_bytes = 0;
@@ -703,7 +747,7 @@ bool storage_format(void)
     return true;
 }
 
-bool storage_init(void)
+bool storage_init(bool usb_device)
 {
     phonefile_init();
     free_q = xQueueCreate(NBUFS, sizeof(uint8_t *));
@@ -735,7 +779,10 @@ bool storage_init(void)
     }
     // Ours until the storage task hands it to a host.
     atomic_store(&s3_has, true);
-    if (!usb_drive_init()) {
+    // In Flash drive mode the port is a USB host, so the volume stays ours.
+    if (!usb_device) {
+        ESP_LOGI(TAG, "USB in Flash drive mode, storage stays with Pollen");
+    } else if (!usb_drive_init()) {
         ESP_LOGE(TAG, "no USB drive");
     }
     // Started either way, so the console can format.

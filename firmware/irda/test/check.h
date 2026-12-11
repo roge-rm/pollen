@@ -42,5 +42,11 @@ void test_uimodel(void);
 void test_phonebook(void);
 void test_telnet(void);
 void test_webform(void);
+void test_gfx(void);
+void test_qr(void);
+void test_tzlist(void);
+void test_led(void);
+void test_saver(void);
+void test_usbfiles(void);
 
 #endif

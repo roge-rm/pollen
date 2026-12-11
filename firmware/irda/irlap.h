@@ -105,6 +105,7 @@ typedef struct irlap_qos {
     uint16_t tx_data_size;
     uint16_t rx_data_size;
     uint8_t tx_window;
+    uint8_t peer_window;      // largest window the peer offered, 1 to 7
     uint16_t tx_max_turn_ms;  // how long the peer lets us hold the line
     uint16_t peer_min_turn_us;
     uint8_t tx_xbofs;         // additional BOFs the peer wants, at our speed

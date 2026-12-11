@@ -23,6 +23,7 @@
 #include "freertos/queue.h"
 #include "driver/gpio.h"
 #include "driver/ledc.h"
+#include "led.h"
 #include "driver/uart.h"
 #include "driver/uart_vfs.h"
 #include "esp_log.h"
@@ -55,6 +56,7 @@
 #include "control.h"
 #include "web.h"
 #include "webform.h"
+#include "usbhost.h"
 
 #define PIN_IR_TX  4   // to the Click's RX (MCP2122 TX input)
 #define PIN_IR_RX  5   // from the Click's TX (MCP2122 RX output)
@@ -148,6 +150,9 @@ static void log_task(void *arg)
             break;
         case EV_CONNECT:
             ESP_LOGI(TAG, "connected to %08lx at %lu", (unsigned long)e.v1, (unsigned long)e.v2);
+            ESP_LOGI(TAG, "link: frame %lu bytes, peer window %lu, max turn %lu ms, peer min turn %lu us",
+                     (unsigned long)(e.v3 & 0xffff), (unsigned long)(e.v3 >> 16),
+                     (unsigned long)(e.v4 & 0xffff), (unsigned long)(e.v4 >> 16));
             break;
         case EV_DATA:
             hex(line, e.data, e.n);
@@ -399,18 +404,35 @@ static bool on_connect_ind(void *user, uint32_t peer)
     return true;
 }
 
+// A discovery the screen asked for (CMD_DISCOVER): its id, tries so far,
+// and a retry due from the irda task's loop (not from irlap's callback).
+#define FIND_TRIES 3
+static uint32_t find_id;
+static int find_tries;
+static bool find_retry;
+
 static void on_discovery_confirm(void *user, const irlap_device *devs, int n, bool media_busy)
 {
-    if (beam_busy(&bm)) {
+    if (beam_busy(&bm) || find_id) {
         log_ev e = {.kind = EV_FOUND, .v1 = n, .v2 = media_busy};
         post(&e);
     }
     beam_discovery_confirm(&bm, devs, n, media_busy);
+    if (find_id && !beam_busy(&bm)) {
+        if (n == 0 && find_tries < FIND_TRIES) {
+            find_retry = true;
+        } else {
+            uis_found(find_id, devs, n, media_busy);
+            find_id = 0;
+        }
+    }
 }
 
 static void on_connect(void *user, uint32_t peer, uint32_t baud)
 {
-    log_ev e = {.kind = EV_CONNECT, .v1 = peer, .v2 = baud};
+    log_ev e = {.kind = EV_CONNECT, .v1 = peer, .v2 = baud,
+                .v3 = ir.qos.tx_data_size | (uint32_t)ir.qos.peer_window << 16,
+                .v4 = ir.qos.tx_max_turn_ms | (uint32_t)ir.qos.peer_min_turn_us << 16};
     post(&e);
     const char *nick = beam_busy(&bm) ? bm.dev.nickname
                        : last_seen.addr == peer ? last_seen.nickname : "";
@@ -559,7 +581,7 @@ static int obex_put_begin(void *user, const char *name, const char *type, int64_
     snprintf(e.text, sizeof(e.text), "%s", name);
     post(&e);
     if (r == 0) {
-        uis_receive_begin(name);
+        uis_receive_begin(name, length > 0 && length <= UINT32_MAX ? (uint32_t)length : 0);
         uis_wake();
     } else {
         uis_event("Refused %s", name);
@@ -639,25 +661,28 @@ static const tinytp_ops obex_tp_ops = {
 
 // --- Sending a file: the beam driver on the irda task ---
 
-enum { CMD_SEND, CMD_CANCEL, CMD_FORMAT, CMD_HANGUP };
+enum { CMD_SEND, CMD_CANCEL, CMD_FORMAT, CMD_HANGUP, CMD_DISCOVER };
 
-// CMD_SEND and CMD_FORMAT come holding the volume (storage_acquire); the
-// irda task releases it when it's done with the command.
+// CMD_SEND and CMD_FORMAT come holding the volume (storage_acquire), or for
+// a send from the flash drive the drive (usbhost_acquire); the irda task
+// releases it when it's done with the command.
 typedef struct {
     uint8_t kind;
     uint32_t addr;          // 0 for the first device found
-    uint32_t id;            // CMD_SEND, CMD_CANCEL: the screen's send id, 0 from the console
+    uint32_t id;            // CMD_SEND, CMD_CANCEL, CMD_DISCOVER: the screen's id, 0 from the console
     uint32_t size;
-    char path[160];
+    char path[CONTROL_PATH_MAX];
 } send_cmd;
 
 // The file under way. Reads happen on the irda task, one OBEX packet (at
 // most OBEX_MAX_PACKET bytes) per reply from the PDA; a FAT read of that
 // size from internal flash takes about a millisecond, which is short next
-// to the IrLAP turnaround. No storage writes run meanwhile, since receiving
+// to the IrLAP turnaround, and from a flash drive a few. A drive pulled
+// mid-send fails the read and the send. No storage writes run meanwhile, since receiving
 // needs the link we're using.
 static FILE *send_fp;
-static bool send_hold;      // the console's hold on the volume, for the send
+static bool send_hold;      // the send's hold on the volume or the drive
+static bool send_on_drive;  // ...the flash drive's
 static uint32_t send_id;    // the send under way's id (send_cmd)
 static long send_pos;
 static uint32_t send_size;
@@ -682,6 +707,22 @@ static const char *type_for(const char *name)
         return "text/plain";
     }
     return NULL;
+}
+
+// A path on the flash drive, else on Pollen's storage.
+static bool path_on_drive(const char *path)
+{
+    return strncmp(path, USBHOST_BASE "/", sizeof(USBHOST_BASE)) == 0;
+}
+
+// Ends a command's hold on whichever side its path is on.
+static void path_release(const char *path)
+{
+    if (path_on_drive(path)) {
+        usbhost_release();
+    } else {
+        storage_release();
+    }
 }
 
 static void send_error(const char *msg, const char *arg)
@@ -742,7 +783,11 @@ static void send_done(void *user, beam_result result, uint8_t code)
     }
     if (send_hold) {
         send_hold = false;
-        storage_release();
+        if (send_on_drive) {
+            usbhost_release();
+        } else {
+            storage_release();
+        }
     }
     log_ev e = {.kind = EV_SEND_DONE, .v1 = result, .v2 = code, .v3 = send_size,
                 .v4 = (uint32_t)((esp_timer_get_time() - send_start_us) / 1000)};
@@ -797,6 +842,22 @@ static void handle_cmd(const send_cmd *c)
         }
         return;
     }
+    if (c->kind == CMD_DISCOVER) {
+        // Only from NDM with nothing else under way; the result comes back
+        // through uis_found.
+        if (beam_busy(&bm) || irlap_connected(&ir)) {
+            uis_found(c->id, NULL, 0, true);
+        } else if (find_id) {
+            // One is running: its result goes to the new id.
+            find_id = c->id;
+        } else {
+            find_id = c->id;
+            find_tries = 1;
+            find_retry = false;
+            irlap_discovery_request(&ir);
+        }
+        return;
+    }
     if (c->kind == CMD_CANCEL) {
         // An id only cancels that send, not one started since.
         if (beam_busy(&bm) && (!c->id || c->id == send_id)) {
@@ -809,23 +870,33 @@ static void handle_cmd(const send_cmd *c)
     // From here on the command's hold is released on every way out; a
     // started send keeps it until send_done.
     if (beam_busy(&bm)) {
-        storage_release();
+        path_release(c->path);
         send_refused(c->id, "a send is already under way", "", "already sending");
         return;
     }
+    if (find_id) {
+        path_release(c->path);
+        send_refused(c->id, "busy, looking for devices", "", "IR busy");
+        return;
+    }
     if (irlap_connected(&ir)) {
-        storage_release();
+        path_release(c->path);
         send_refused(c->id, "busy, a PDA is connected", "", "a PDA is connected");
         return;
     }
-    if (!storage_available()) {
-        storage_release();
+    bool drive = path_on_drive(c->path);
+    if (!drive && !storage_available()) {
+        path_release(c->path);
         send_refused(c->id, "storage isn't available", "", "no storage");
         return;
     }
     send_fp = fopen(c->path, "rb");
+    if (send_fp && drive) {
+        // Reads straight into the packet, so no USB transfer is bigger.
+        setvbuf(send_fp, NULL, _IONBF, 0);
+    }
     if (!send_fp) {
-        storage_release();
+        path_release(c->path);
         send_refused(c->id, "can't open ", c->path, "can't open the file");
         return;
     }
@@ -846,13 +917,14 @@ static void handle_cmd(const send_cmd *c)
     if (!beam_start(&bm, c->addr, name, type_for(name), c->size)) {
         fclose(send_fp);
         send_fp = NULL;
-        storage_release();
+        path_release(c->path);
         send_error("busy, IrLAP isn't idle", "");
         uis_beam_done(false, "IR busy");
         uis_event("Beam failed: IR busy");
         return;
     }
     send_hold = true;
+    send_on_drive = drive;
 }
 
 static void start_services(void)
@@ -977,6 +1049,16 @@ static void irda_task(void *arg)
         if (xQueueReceive(cmd_q, &cmd, 0)) {
             handle_cmd(&cmd);
         }
+        if (find_retry) {
+            find_retry = false;
+            if (irlap_connected(&ir) || beam_busy(&bm)) {
+                uis_found(find_id, NULL, 0, true);
+                find_id = 0;
+            } else {
+                find_tries++;
+                irlap_discovery_request(&ir);
+            }
+        }
         irlap_poll(&ir);
         // lwIP's output into the line before IrLMP pulls from it.
         pppserver_pump(&dial);
@@ -1081,22 +1163,31 @@ static bool is_addr(const char *s)
     return true;
 }
 
-// Takes the volume, checks the file and queues the send, which keeps the
-// hold until the irda task is done with it.
+// Takes the volume (or the flash drive, for a path under /usb), checks the
+// file and queues the send, which keeps the hold until the irda task is
+// done with it.
 static control_result queue_send(const char *path, uint32_t addr, uint32_t id, uint32_t *size)
 {
-    if (!storage_acquire_wait(CONTROL_TAKE_MS)) {
-        return CONTROL_NO_DRIVE;
-    }
-    if (!storage_available()) {
-        storage_release();
-        return CONTROL_NO_STORAGE;
-    }
     send_cmd c = {.kind = CMD_SEND, .addr = addr, .id = id};
-    snprintf(c.path, sizeof(c.path), "%s", path);
+    if (snprintf(c.path, sizeof(c.path), "%s", path) >= (int)sizeof(c.path)) {
+        return CONTROL_NO_FILE;
+    }
+    if (path_on_drive(c.path)) {
+        if (!usbhost_acquire()) {
+            return CONTROL_NO_FLASH;
+        }
+    } else {
+        if (!storage_acquire_wait(CONTROL_TAKE_MS)) {
+            return CONTROL_NO_DRIVE;
+        }
+        if (!storage_available()) {
+            storage_release();
+            return CONTROL_NO_STORAGE;
+        }
+    }
     struct stat st;
     if (stat(c.path, &st) != 0 || !S_ISREG(st.st_mode)) {
-        storage_release();
+        path_release(c.path);
         return CONTROL_NO_FILE;
     }
     c.size = (uint32_t)st.st_size;
@@ -1105,16 +1196,29 @@ static control_result queue_send(const char *path, uint32_t addr, uint32_t id, u
     return CONTROL_OK;
 }
 
-control_result control_send(const char *path, uint32_t *id)
+// Ids for the screen's sends and discoveries. Only the UI task asks, so a
+// plain counter will do. Never 0.
+static uint32_t screen_id(void)
 {
-    // Only the UI task calls this, so a plain counter will do. Never 0.
     static uint32_t next_id;
     if (++next_id == 0) {
         next_id = 1;
     }
-    *id = next_id;
+    return next_id;
+}
+
+control_result control_send(const char *path, uint32_t addr, uint32_t *id)
+{
+    *id = screen_id();
     uint32_t size;
-    return queue_send(path, 0, next_id, &size);
+    return queue_send(path, addr, *id, &size);
+}
+
+void control_discover(uint32_t *id)
+{
+    *id = screen_id();
+    send_cmd c = {.kind = CMD_DISCOVER, .id = *id};
+    xQueueSend(cmd_q, &c, portMAX_DELAY);
 }
 
 void control_cancel(uint32_t id)
@@ -1165,20 +1269,26 @@ static void cmd_send(char *args)
         printf("usage: send PATH [ADDR], e.g. send inbox/Memo.txt\n");
         return;
     }
-    // Paths are under /data, given with or without it.
+    // Paths are under /data, given with or without it, or on the flash
+    // drive under /usb.
+    bool on_usb = false;
     if (strncmp(path, STORAGE_BASE "/", sizeof(STORAGE_BASE)) == 0) {
         path += sizeof(STORAGE_BASE);
+    } else if (strncmp(path, USBHOST_BASE "/", sizeof(USBHOST_BASE)) == 0) {
+        path += sizeof(USBHOST_BASE);
+        on_usb = true;
     }
+    const char *base = on_usb ? USBHOST_BASE : STORAGE_BASE;
     while (*path == '/') {
         path++;
     }
     if (!fat_path_ok(path)) {
-        printf("send: stay under %s\n", STORAGE_BASE);
+        printf("send: stay under %s or %s\n", STORAGE_BASE, USBHOST_BASE);
         return;
     }
     char full[160];
-    snprintf(full, sizeof(full), STORAGE_BASE "/%s", path);
-    if (!storage_owned()) {
+    snprintf(full, sizeof(full), "%s/%s", base, path);
+    if (!on_usb && !storage_owned()) {
         printf("send: waiting for the computer to let go of the drive\n");
     }
     uint32_t size = 0;
@@ -1194,6 +1304,9 @@ static void cmd_send(char *args)
         break;
     case CONTROL_NO_FILE:
         printf("send: no file %s\n", full);
+        break;
+    case CONTROL_NO_FLASH:
+        printf("send: no flash drive mounted\n");
         break;
     }
 }
@@ -1369,6 +1482,54 @@ static void cmd_webpass(char *args)
     memset(args, 0, n);
 }
 
+static void cmd_usb(void)
+{
+    if (usbhost_mode() == USB_MODE_DRIVE) {
+        static const char *const what[] = {
+            [USBHOST_OFF] = "off",
+            [USBHOST_NONE] = "no drive",
+            [USBHOST_MOUNTING] = "mounting",
+            [USBHOST_MOUNTED] = "mounted at " USBHOST_BASE,
+            [USBHOST_UNREADABLE] = "a drive with no FAT32 or exFAT volume",
+        };
+        printf("usb: Flash drive mode, %s", what[usbhost_get_state()]);
+        if (usbhost_mounted() && usbhost_free_kb() != UINT32_MAX) {
+            printf(", %lu KB free of %lu KB", (unsigned long)usbhost_free_kb(),
+                   (unsigned long)usbhost_total_kb());
+        }
+        printf("; beams saved to %s\n", save_to_name(usbhost_save_to()));
+        return;
+    }
+    storage_state st;
+    storage_status(&st);
+    printf("usb: Computer mode, computer %s, drive %s%s, %d hold(s)\n",
+           st.host ? "attached" : "not attached",
+           st.host_has ? "with the computer" : st.owned ? "with Pollen" : "changing hands",
+           st.owned && !st.available ? " (not mounted)" : "", st.users);
+}
+
+// usbmode computer|drive: saved, used from the next restart.
+static void cmd_usbmode(char *args)
+{
+    char *arg = args + strspn(args, " \t");
+    arg[strcspn(arg, " \t")] = 0;
+    if (!*arg) {
+        printf("usbmode: %s (computer or drive; a change takes a restart)\n",
+               usb_mode_name(usbhost_mode()));
+        return;
+    }
+    usb_mode m;
+    if (!usb_mode_parse(arg, &m)) {
+        printf("usage: usbmode computer|drive\n");
+        return;
+    }
+    if (!usbhost_mode_save(m)) {
+        printf("usbmode: couldn't save it\n");
+        return;
+    }
+    printf("usbmode: %s from the next restart\n", usb_mode_name(m));
+}
+
 static void run_command(char *line)
 {
     while (*line == ' ' || *line == '\t') {
@@ -1390,12 +1551,9 @@ static void run_command(char *line)
         }
         storage_release();
     } else if (strcmp(line, "usb") == 0) {
-        storage_state st;
-        storage_status(&st);
-        printf("usb: computer %s, drive %s%s, %d hold(s)\n",
-               st.host ? "attached" : "not attached",
-               st.host_has ? "with the computer" : st.owned ? "with Pollen" : "changing hands",
-               st.owned && !st.available ? " (not mounted)" : "", st.users);
+        cmd_usb();
+    } else if (strcmp(line, "usbmode") == 0) {
+        cmd_usbmode(args);
     } else if (strcmp(line, "send") == 0) {
         cmd_send(args);
     } else if (strcmp(line, "format") == 0) {
@@ -1423,8 +1581,8 @@ static void run_command(char *line)
     } else if (strcmp(line, "webpass") == 0) {
         cmd_webpass(args);
     } else if (*line) {
-        printf("commands: ls, send PATH [ADDR], cancel, format yes, usb, wifi [SSID PASSWORD | off],"
-               " tz [TZ], net, phone, input, webpass [PASSWORD | off]\n");
+        printf("commands: ls, send PATH [ADDR], cancel, format yes, usb, usbmode [computer | drive],"
+               " wifi [SSID PASSWORD | off], tz [TZ], net, phone, input, webpass [PASSWORD | off]\n");
     }
 }
 
@@ -1540,18 +1698,25 @@ void app_main(void)
     vTaskDelay(pdMS_TO_TICKS(10));
     uart_flush_input(IR_UART);
 
-    // Before the irda task: storage writes stall the cache, so they happen
-    // in the storage task. CONFIG_UART_ISR_IN_IRAM keeps UART1 receiving
-    // meanwhile.
-    storage_init();
-
-    // NVS for the Wi-Fi network and time zone, then lwIP, PPP and Wi-Fi.
+    // NVS for the USB mode, the Wi-Fi network and time zone.
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
         err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(err);
+    usbhost_load_settings();
+
+    // Before the irda task: storage writes stall the cache, so they happen
+    // in the storage task. CONFIG_UART_ISR_IN_IRAM keeps UART1 receiving
+    // meanwhile. The native USB port is a drive for a computer or a host
+    // for a flash drive, never both.
+    storage_init(usbhost_mode() == USB_MODE_COMPUTER);
+    if (usbhost_mode() == USB_MODE_DRIVE && !usbhost_start()) {
+        ESP_LOGE(TAG, "no flash drives");
+    }
+
+    // lwIP, PPP and Wi-Fi.
     ESP_ERROR_CHECK(esp_netif_init());
     if (!pppserver_init()) {
         ESP_LOGE(TAG, "PPP server: out of memory");
@@ -1571,5 +1736,6 @@ void app_main(void)
     xTaskCreatePinnedToCore(irda_task, "irda", 8192, NULL, 10, NULL, 1);
     xTaskCreate(console_task, "console", 6144, NULL, 3, NULL);
     ui_start();
+    led_start();
     web_start();
 }
