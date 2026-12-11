@@ -52,7 +52,7 @@ Press the encoder on any home page for the inbox. When something happens, like "
 
 - Encoder: turn to move through a list, press to pick.
 - Top left: back to the home screen (back a step on the Wi-Fi and beam screens).
-- Top right: the outbox, or the inbox from the outbox. Pick a file and Pollen looks for PDAs in front of it, then lists them by name. Pick one to beam to it, or search again.
+- Top right: the outbox, or the inbox from the outbox. Pick a file and Pollen looks for PDAs in front of it, beams to it straight away if there is only one, or lists them by name to pick from.
 - Bottom left: settings (Wi-Fi, forget Wi-Fi, time zone, date and time, web password, phone book, screensaver, saver after, screen timeout, contrast, LED, USB mode, save beams to, format storage, info).
 - Bottom right: stop a beam or hang up a call. Press the encoder to confirm, anything else backs out.
 

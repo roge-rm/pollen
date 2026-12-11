@@ -505,6 +505,8 @@ static void back_to_pick(void)
     ui_list_set_count(&list, nfiles);
 }
 
+static void start_beam(uint32_t addr);
+
 // From the UI loop: the discovery's result turns into the list.
 static bool pick_tick(void)
 {
@@ -513,6 +515,11 @@ static bool pick_tick(void)
         return false;
     }
     shown = find_my_id;
+    // Only one PDA in range: beam to it without asking.
+    if (us.found_n == 1) {
+        start_beam(us.found[0].addr);
+        return true;
+    }
     ui_list_init(&list, us.found_n ? us.found_n + 1 : 1, LIST_ROWS);
     return true;
 }
