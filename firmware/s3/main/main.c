@@ -24,6 +24,8 @@
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "led.h"
+#include "tls.h"
+#include "tlsreq.h"
 #include "driver/uart.h"
 #include "driver/uart_vfs.h"
 #include "esp_log.h"
@@ -1530,6 +1532,26 @@ static void cmd_usbmode(char *args)
     printf("usbmode: %s from the next restart\n", usb_mode_name(m));
 }
 
+// tls [on|off]: the TLS offload for pMail, saved to NVS.
+static void cmd_tls(char *args)
+{
+    char *arg = args + strspn(args, " \t");
+    arg[strcspn(arg, " \t")] = 0;
+    if (strcmp(arg, "on") == 0 || strcmp(arg, "off") == 0) {
+        if (!tls_offload_set(strcmp(arg, "on") == 0)) {
+            printf("tls: couldn't save it\n");
+        }
+    } else if (*arg) {
+        printf("usage: tls [on | off]\n");
+        return;
+    }
+    tls_state st;
+    tls_offload_status(&st);
+    printf("tls: offload %s, port %d, %d of %d sessions open, %lu since boot (%lu refused)\n",
+           tls_offload_on() ? "on" : "off", TLS_PORT, st.open, TLS_SESSIONS_MAX,
+           (unsigned long)st.total, (unsigned long)st.refused);
+}
+
 static void run_command(char *line)
 {
     while (*line == ' ' || *line == '\t') {
@@ -1580,9 +1602,12 @@ static void run_command(char *line)
         ui_print_input();
     } else if (strcmp(line, "webpass") == 0) {
         cmd_webpass(args);
+    } else if (strcmp(line, "tls") == 0) {
+        cmd_tls(args);
     } else if (*line) {
         printf("commands: ls, send PATH [ADDR], cancel, format yes, usb, usbmode [computer | drive],"
-               " wifi [SSID PASSWORD | off], tz [TZ], net, phone, input, webpass [PASSWORD | off]\n");
+               " wifi [SSID PASSWORD | off], tz [TZ], net, phone, input, webpass [PASSWORD | off],"
+               " tls [on | off]\n");
     }
 }
 
@@ -1718,13 +1743,17 @@ void app_main(void)
 
     // lwIP, PPP and Wi-Fi.
     ESP_ERROR_CHECK(esp_netif_init());
-    if (!pppserver_init()) {
+    bool ppp_ok = pppserver_init();
+    if (!ppp_ok) {
         ESP_LOGE(TAG, "PPP server: out of memory");
     }
     if (!bbs_init()) {
         ESP_LOGE(TAG, "BBS calls: out of memory, every number goes to the internet");
     }
     wifi_init();
+    if (ppp_ok && !tls_offload_init()) {
+        ESP_LOGE(TAG, "TLS offload: out of memory");
+    }
     ESP_LOGI(TAG, "free heap %u bytes internal, %u PSRAM",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));

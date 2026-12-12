@@ -45,6 +45,7 @@
 #include "uistate.h"
 #include "led.h"
 #include "led_model.h"
+#include "tls.h"
 #include "wifi.h"
 #include "usbfiles.h"
 #include "usbhost.h"
@@ -1058,6 +1059,7 @@ static bool draw_view(void)
         v->saver_secs = saver_secs;
         v->contrast = contrast;
         v->led = led_get_setting();
+        v->tls_on = tls_offload_on();
         break;
     case SCR_INFO:
         fill_info(v);
@@ -1207,6 +1209,11 @@ static void press_setting(void)
         break;
     case SET_LED:
         led_set_setting((led_get_setting() + 1) % LED_LEVELS);
+        break;
+    case SET_TLS:
+        if (!tls_offload_set(!tls_offload_on())) {
+            message("Couldn't save it", "", SCR_SETTINGS);
+        }
         break;
     case SET_USBMODE:
         usb_mode_next = usbhost_mode() == USB_MODE_DRIVE ? USB_MODE_COMPUTER : USB_MODE_DRIVE;

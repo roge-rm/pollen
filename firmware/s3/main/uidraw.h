@@ -67,7 +67,7 @@ typedef enum {
 
 // Settings rows, in order.
 enum {
-    SET_INBOX, SET_WIFI, SET_FORGET, SET_TZ, SET_DATE, SET_WEBPASS, SET_PHONE, SET_SAVER, SET_SAVER_T, SET_TIMEOUT, SET_CONTRAST, SET_LED, SET_USBMODE, SET_SAVETO, SET_FORMAT, SET_INFO,
+    SET_INBOX, SET_WIFI, SET_FORGET, SET_TZ, SET_DATE, SET_WEBPASS, SET_PHONE, SET_TLS, SET_SAVER, SET_SAVER_T, SET_TIMEOUT, SET_CONTRAST, SET_LED, SET_USBMODE, SET_SAVETO, SET_FORMAT, SET_INFO,
     SET_COUNT,
 };
 
@@ -153,6 +153,7 @@ typedef struct {
     uint16_t saver_secs;
     uint8_t contrast;
     uint8_t led;
+    bool tls_on;                        // TLS offload for pMail
 
     // Info.
     char version[32];

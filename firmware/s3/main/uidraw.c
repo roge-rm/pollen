@@ -964,6 +964,10 @@ static void setting_text(const ui_view *v, int item, const char **label, char *v
     case SET_PHONE:
         *label = "Phone book";
         break;
+    case SET_TLS:
+        *label = "TLS offload";
+        snprintf(value, size, "%s", v->tls_on ? "on" : "off");
+        break;
     case SET_SAVER:
         *label = "Screensaver";
         snprintf(value, size, "%s", saver_style_name(v->saver_style));

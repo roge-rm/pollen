@@ -30,6 +30,7 @@ int main(void)
     test_led();
     test_saver();
     test_usbfiles();
+    test_tlsreq();
     printf("%d checks, %d failed\n", check_count, check_failures);
     return check_failures ? 1 : 0;
 }

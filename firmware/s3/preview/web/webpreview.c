@@ -179,6 +179,9 @@ void pppserver_status(pppserver_state *st)
     st->line = g_call_ppp;
     st->peer_ip = g_call_ppp ? htonl(0xc0a8fa02) : 0;
 }
+static bool g_tls;
+bool tls_offload_on(void) { return g_tls; }
+bool tls_offload_set(bool on) { g_tls = on; return true; }
 void bbs_status(bbs_state *st)
 {
     memset(st, 0, sizeof(*st));

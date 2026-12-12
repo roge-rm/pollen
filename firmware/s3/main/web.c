@@ -31,6 +31,7 @@
 #include "phonefile.h"
 #include "pppserver.h"
 #include "bbs.h"
+#include "tls.h"
 #include "uistate.h"
 #include "uimodel.h"
 #include "tzlist.h"
@@ -504,12 +505,8 @@ static void wifi_row(void)
     pf("</td></tr>");
 }
 
-static esp_err_t status_get(httpd_req_t *req)
+static esp_err_t status_page(httpd_req_t *req, const char *msg)
 {
-    esp_err_t ret = ESP_OK;
-    if (!allowed(req, &ret)) {
-        return ret;
-    }
     uistate us;
     uis_get(&us);
     pppserver_state ps;
@@ -520,6 +517,7 @@ static esp_err_t status_get(httpd_req_t *req)
     storage_status(&ss);
 
     page_start("Status", NULL, NAV_STATUS);
+    note(msg);
     card(NULL);
     pf("<table class=\"kv\">");
     time_t now = time(NULL);
@@ -580,8 +578,41 @@ static esp_err_t status_get(httpd_req_t *req)
     pf("<tr><td>Last</td><td>");
     pe(us.last[0] ? us.last : "nothing yet");
     pf("</td></tr></table></div>");
+    bool tls_on = tls_offload_on();
+    card("TLS offload");
+    pf("<p>Pollen does TLS for pMail: %s.</p><form method=\"post\" action=\"/tls\">", tls_on ? "on" : "off");
+    token_field();
+    pf("<input type=\"hidden\" name=\"v\" value=\"%s\"><input type=\"submit\" value=\"%s\"></form>",
+       tls_on ? "off" : "on", tls_on ? "Turn off" : "Turn on");
+    card_end();
     pf("<p class=\"mu\">From Wi-Fi: http://pollen.local<br>From the PDA: http://192.168.250.1</p>");
     return page_send(req, NULL);
+}
+
+static esp_err_t status_get(httpd_req_t *req)
+{
+    esp_err_t ret = ESP_OK;
+    if (!allowed(req, &ret)) {
+        return ret;
+    }
+    return status_page(req, NULL);
+}
+
+static esp_err_t tls_post_h(httpd_req_t *req)
+{
+    esp_err_t ret = ESP_OK;
+    if (!changing_form(req, &ret)) {
+        return ret;
+    }
+    char v[4];
+    if (!web_form_get(mem->body, "v", v, sizeof(v)) || (strcmp(v, "on") && strcmp(v, "off"))) {
+        return status_page(req, NULL);
+    }
+    bool on = strcmp(v, "on") == 0;
+    if (!tls_offload_set(on)) {
+        return status_page(req, "Couldn't save it.");
+    }
+    return status_page(req, on ? "TLS offload is on." : "TLS offload is off.");
 }
 
 // --- Wi-Fi ---
@@ -1614,7 +1645,7 @@ void web_start(void)
     cfg.task_priority = 3;
     cfg.core_id = 0;               // away from the irda task on core 1
     cfg.max_open_sockets = 4;
-    cfg.max_uri_handlers = 22;
+    cfg.max_uri_handlers = 24;
     cfg.lru_purge_enable = true;
     cfg.recv_wait_timeout = 10;    // PPP over IR is slow
     cfg.send_wait_timeout = 10;
@@ -1629,6 +1660,7 @@ void web_start(void)
         esp_err_t (*fn)(httpd_req_t *);
     } routes[] = {
         {"/", HTTP_GET, status_get},
+        {"/tls", HTTP_POST, tls_post_h},
         {"/wifi", HTTP_GET, wifi_get_h},
         {"/wifi/scan", HTTP_POST, wifi_scan_h},
         {"/wifi/join", HTTP_POST, wifi_join_h},

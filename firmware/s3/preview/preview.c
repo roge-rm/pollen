@@ -395,6 +395,14 @@ static void sc_settings_led(ui_view *v)
     ui_list_move(&v->list, SET_LED - 1);
 }
 
+// The TLS offload row, turned on.
+static void sc_settings_tls(ui_view *v)
+{
+    sc_settings(v);
+    v->tls_on = true;
+    ui_list_move(&v->list, SET_TLS - 1);
+}
+
 // The screensaver rows.
 static void sc_settings_saver(ui_view *v)
 {
@@ -838,6 +846,7 @@ static const scenario scenarios[] = {
     { "settings", sc_settings, NULL },
     { "settings-time", sc_settings_time, NULL },
     { "settings-led", sc_settings_led, NULL },
+    { "settings-tls", sc_settings_tls, NULL },
     { "settings-saver", sc_settings_saver, NULL },
     { "settings-saver-after", sc_settings_saver_t, NULL },
     { "saver-pollen-1", sc_saver_pollen_1, NULL },

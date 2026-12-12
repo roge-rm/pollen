@@ -5,6 +5,7 @@
 // compression is off in sdkconfig so NAPT sees whole headers.
 #include "pppserver.h"
 #include <stdatomic.h>
+#include <stdio.h>
 #include <string.h>
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -328,4 +329,9 @@ void pppserver_status(pppserver_state *st)
     st->ring_drops = atomic_load(&ring_drops);
     st->rx_drops = atomic_load(&rx_drops);
     st->calls = atomic_load(&calls);
+}
+
+void pppserver_netif_name(char *out, size_t size)
+{
+    snprintf(out, size, "%c%c%u", ppp_netif.name[0], ppp_netif.name[1], (unsigned)ppp_netif.num);
 }

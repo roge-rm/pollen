@@ -50,4 +50,8 @@ typedef struct {
 // Any task, for the console.
 void pppserver_status(pppserver_state *st);
 
+// lwIP's name for the PPP netif, e.g. "pp0", for binding a socket to it.
+// Any task, after pppserver_init.
+void pppserver_netif_name(char *out, size_t size);
+
 #endif

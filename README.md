@@ -139,6 +139,20 @@ Pollen keeps a copy of the phone book and reads the file again each time it take
 
 If there's no `phonebook.txt`, Pollen writes one with examples after a format or when you first use `phone` on the console. On the console, `phone` lists the entries, `phone add 5551000 bbs.example.com:23 Example BBS` adds or replaces one, `phone del 5551000` takes it out and `phone strict on` or `off` sets strict. Settings > Phone book shows the list on Pollen's screen. While you're on a BBS the status screen shows its name.
 
+## TLS offload
+
+Pollen can do TLS for a PDA app that's too slow to do it itself, like pMail on the AlphaSmart Dana reading Gmail. It's off by default: turn it on in Settings > TLS offload, on the Status web page or with `tls on` on the console. The link between the PDA and Pollen is IR and isn't encrypted, so passwords the app sends pass through Pollen in the clear.
+
+While the PDA is dialled in, the app opens a plain TCP connection to 192.168.250.1 port 4443 and sends one line, within 10 seconds and at most 300 bytes:
+
+```
+TLS1 imap.gmail.com 993
+```
+
+`TLS1` is case-sensitive. Pollen connects to that host and port with TLS, checks the certificate against its built-in list and its clock, and answers `OK` or `ERR <code> <text>` and closes. After `OK` the bytes go straight through both ways. A clean close on one side closes the other with a FIN, and an error with a reset.
+
+Error codes: OFF (turned off), BUSY (3 sessions already open), BADREQ, DNS, CONNECT, TIMEOUT, CLOCK (clock not set), CERT (certificate check failed), TLS (other handshake failure), NOWIFI. Pollen only listens on the dial-up link, never on Wi-Fi. A session closes after 30 minutes with nothing sent.
+
 ## Web pages
 
 Pollen has a few plain web pages, made to work in old Palm browsers (Blazer, Xiino, Eudora Web) as well as on a phone or computer.
