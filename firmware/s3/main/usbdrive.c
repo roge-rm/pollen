@@ -11,6 +11,7 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "tinyusb.h"
@@ -36,7 +37,9 @@ static bool host_has;
 static bool attention;          // media change not yet reported
 static wl_handle_t wl = WL_INVALID_HANDLE;
 static size_t sector_size, total_size;
-static uint8_t sector[CONFIG_WL_SECTOR_SIZE];   // read-modify-write of part of a sector
+// Read-modify-write of part of a sector. In PSRAM: the flash driver copies
+// it through internal RAM itself while the cache is off.
+static uint8_t *sector;
 
 static atomic_bool configured, suspended, host_has_flag;
 static atomic_uint write_ms;
@@ -119,9 +122,10 @@ void __wrap_tud_msc_capacity_cb(uint8_t lun, uint32_t *block_count, uint16_t *bl
     xSemaphoreGive(mux);
 }
 
-static bool in_range(uint8_t lun, size_t addr, uint32_t n)
+static bool in_range(uint8_t lun, uint32_t lba, size_t addr, uint32_t n)
 {
-    if (addr + n > total_size || addr + n < addr) {
+    // Check the LBA first: lba * sector_size wraps in 32 bits for a bad LBA.
+    if (lba >= total_size / sector_size || addr + n > total_size || addr + n < addr) {
         tud_msc_set_sense(lun, SCSI_SENSE_ILLEGAL_REQUEST, 0x21, 0);   // LBA out of range
         return false;
     }
@@ -136,7 +140,7 @@ int32_t __wrap_tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, voi
     }
     size_t addr = (size_t)lba * sector_size + offset;
     int32_t r = -1;
-    if (in_range(lun, addr, bufsize)) {
+    if (in_range(lun, lba, addr, bufsize)) {
         if (wl_read(wl, addr, buffer, bufsize) == ESP_OK) {
             r = (int32_t)bufsize;
         } else {
@@ -192,7 +196,7 @@ int32_t __wrap_tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset, ui
     atomic_store(&write_ms, now_ms());
     size_t addr = (size_t)lba * sector_size + offset;
     int32_t r = -1;
-    if (in_range(lun, addr, bufsize)) {
+    if (in_range(lun, lba, addr, bufsize)) {
         esp_err_t err = write_bytes(addr, buffer, bufsize);
         if (err == ESP_OK) {
             r = (int32_t)bufsize;
@@ -229,10 +233,10 @@ void usb_drive_give(wl_handle_t handle)
     wl = handle;
     sector_size = wl_sector_size(handle);
     total_size = wl_size(handle);
-    if (sector_size == 0 || sector_size > sizeof(sector)) {
+    if (!sector || sector_size == 0 || sector_size > CONFIG_WL_SECTOR_SIZE) {
         // Can't happen with CONFIG_WL_SECTOR_SIZE; serve nothing rather than overrun.
         total_size = 0;
-        sector_size = sizeof(sector);
+        sector_size = CONFIG_WL_SECTOR_SIZE;
     }
     host_has = true;
     attention = true;
@@ -257,7 +261,8 @@ uint32_t usb_drive_write_ms(void)
 bool usb_drive_init(void)
 {
     mux = xSemaphoreCreateMutex();
-    if (!mux) {
+    sector = heap_caps_malloc(CONFIG_WL_SECTOR_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!mux || !sector) {
         return false;
     }
     tinyusb_config_t cfg = TINYUSB_DEFAULT_CONFIG(usb_event);

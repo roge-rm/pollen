@@ -3,6 +3,7 @@
 // sent with a Content-Length, since old browsers may not take chunked
 // replies. Downloads write their own headers for the same reason.
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdarg.h>
 #include <string.h>
 #include <errno.h>
@@ -13,6 +14,7 @@
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "nvs.h"
 #include "mdns.h"
@@ -23,6 +25,7 @@
 #include "freertos/semphr.h"
 #include "web.h"
 #include "webform.h"
+#include "webcss.h"
 #include "wifi.h"
 #include "storage.h"
 #include "phonefile.h"
@@ -40,7 +43,8 @@ static const char *TAG = "web";
 #define NVS_KEY "webpass"
 // File pages wait this long for the computer to let go of the drive.
 #define DRIVE_WAIT_MS 4000
-#define PAGE_MAX 32768
+// 33 KB: room for as many file rows as plain pages had in 32 KB.
+#define PAGE_MAX 33792
 #define PAGE_TAIL 64             // kept free for the page's end
 #define BODY_MAX 2048            // urlencoded forms
 #define IO_SIZE 4096             // file transfer chunks
@@ -120,19 +124,54 @@ static void pu(const char *s)
     pf("%s", mem->enc);
 }
 
-static void page_start(const char *title, const char *refresh)
+// The links at the top; page_start marks the page's own.
+enum { NAV_NONE = -1, NAV_STATUS, NAV_WIFI, NAV_TZ, NAV_PHONE, NAV_FILES, NAV_PASS };
+static const char *const nav_links[][2] = {
+    {"/", "Status"}, {"/wifi", "Wi-Fi"}, {"/tz", "Time"},
+    {"/phone", "Phone"}, {"/files", "Files"}, {"/pass", "Password"},
+};
+
+// Pages are plain HTML that reads fine with the stylesheet ignored: the
+// pipes between the links are only hidden by it.
+static void page_start(const char *title, const char *refresh, int nav)
 {
     plen = 0;
     pfull = false;
-    pf("<html><head><title>Pollen: %s</title>"
-       "<meta name=\"viewport\" content=\"width=device-width\">", title);
+    pf("<!DOCTYPE html><html><head><title>Pollen: %s</title>"
+       "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+       "<link rel=\"stylesheet\" href=\"" WEB_CSS_URL "\">", title);
     if (refresh) {
         pf("<meta http-equiv=\"refresh\" content=\"3;url=%s\">", refresh);
     }
-    pf("</head><body><b>Pollen</b><br>"
-       "<a href=\"/\">Status</a> | <a href=\"/wifi\">Wi-Fi</a> | <a href=\"/tz\">Time</a> | "
-       "<a href=\"/phone\">Phone</a> | <a href=\"/files\">Files</a> | <a href=\"/pass\">Password</a>"
-       "<hr><h3>%s</h3>", title);
+    pf("</head><body><div class=\"top\"><div class=\"logo\"><b>Pollen</b></div><div class=\"nav\">");
+    for (int i = 0; i < (int)(sizeof(nav_links) / sizeof(nav_links[0])); i++) {
+        pf("%s<a href=\"%s\"%s>%s</a>", i ? " <i>|</i> " : "", nav_links[i][0],
+           i == nav ? " class=\"on\"" : "", nav_links[i][1]);
+    }
+    pf("</div></div><div class=\"main\"><h3>%s</h3>", title);
+}
+
+// A panel around a part of a page, closed with card_end.
+static void card(const char *heading)
+{
+    pf("<div class=\"card\">");
+    if (heading) {
+        pf("<h4>%s</h4>", heading);
+    }
+}
+
+static void card_end(void)
+{
+    pf("</div>");
+}
+
+// Used space as a bar under a free-space line.
+static void space_bar(uint32_t free_kb, uint32_t total_kb)
+{
+    if (total_kb && total_kb != UINT32_MAX && free_kb <= total_kb) {
+        pf("<div class=\"bar\"><div style=\"width:%d%%\"></div></div>",
+           ui_percent(total_kb - free_kb, total_kb));
+    }
 }
 
 static esp_err_t page_send(httpd_req_t *req, const char *status)
@@ -140,7 +179,7 @@ static esp_err_t page_send(httpd_req_t *req, const char *status)
     if (pfull) {
         plen += (size_t)snprintf(mem->page + plen, PAGE_TAIL, "<p>(cut short)");
     }
-    plen += (size_t)snprintf(mem->page + plen, PAGE_MAX - plen, "</body></html>");
+    plen += (size_t)snprintf(mem->page + plen, PAGE_MAX - plen, "</div></body></html>");
     httpd_resp_set_status(req, status ? status : "200 OK");
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
@@ -151,7 +190,7 @@ static esp_err_t page_send(httpd_req_t *req, const char *status)
 static void note(const char *text)
 {
     if (text && *text) {
-        pf("<p><b>");
+        pf("<p class=\"note\"><b>");
         pe(text);
         pf("</b></p>");
     }
@@ -165,13 +204,15 @@ static void token_field(void)
 static esp_err_t message_page(httpd_req_t *req, const char *status, const char *title,
                               const char *text, const char *back)
 {
-    page_start(title, NULL);
+    page_start(title, NULL, NAV_NONE);
+    card(NULL);
     pf("<p>");
     pe(text);
     pf("</p>");
     if (back) {
         pf("<p><a href=\"%s\">Back</a></p>", back);
     }
+    card_end();
     return page_send(req, status);
 }
 
@@ -292,12 +333,13 @@ static bool allowed(httpd_req_t *req, esp_err_t *ret)
     }
     char pass[WEB_PASS_MAX + 1];
     if (!pass_get(pass)) {
-        page_start("Set a password", NULL);
+        page_start("Set a password", NULL, NAV_NONE);
+        card(NULL);
         pf("<p>The web pages need a password before they can be used over Wi-Fi. Set one:</p><ul>"
            "<li>on Pollen's screen, Settings &gt; Web password</li>"
            "<li>from the serial console: webpass PASSWORD</li>"
            "<li>from the PDA's browser while dialled in: http://192.168.250.1/pass</li></ul>"
-           "<p>Then log in as %s.</p>", WEB_USER);
+           "<p>Then log in as %s.</p></div>", WEB_USER);
         *ret = page_send(req, "403 Forbidden");
         return false;
     }
@@ -477,8 +519,9 @@ static esp_err_t status_get(httpd_req_t *req)
     storage_state ss;
     storage_status(&ss);
 
-    page_start("Status", NULL);
-    pf("<table>");
+    page_start("Status", NULL, NAV_STATUS);
+    card(NULL);
+    pf("<table class=\"kv\">");
     time_t now = time(NULL);
     struct tm tm;
     localtime_r(&now, &tm);
@@ -531,12 +574,13 @@ static esp_err_t status_get(httpd_req_t *req)
     uint32_t kb = storage_free_kb();
     if (kb != UINT32_MAX) {
         pf("<br>%lu KB free", (unsigned long)kb);
+        space_bar(kb, storage_total_kb());
     }
     pf("</td></tr>");
     pf("<tr><td>Last</td><td>");
     pe(us.last[0] ? us.last : "nothing yet");
-    pf("</td></tr></table>");
-    pf("<p>From Wi-Fi: http://pollen.local<br>From the PDA: http://192.168.250.1</p>");
+    pf("</td></tr></table></div>");
+    pf("<p class=\"mu\">From Wi-Fi: http://pollen.local<br>From the PDA: http://192.168.250.1</p>");
     return page_send(req, NULL);
 }
 
@@ -551,9 +595,10 @@ static esp_err_t wifi_page(httpd_req_t *req, const char *msg)
     if (sc == WIFI_SCAN_RUNNING || ts == WIFI_TRY_RUNNING) {
         refresh = "/wifi";
     }
-    page_start("Wi-Fi", refresh);
+    page_start("Wi-Fi", refresh, NAV_WIFI);
     note(msg);
-    pf("<table>");
+    card(NULL);
+    pf("<table class=\"kv\">");
     wifi_row();
     char saved[WIFI_SSID_MAX + 1];
     wifi_saved_ssid(saved);
@@ -574,7 +619,16 @@ static esp_err_t wifi_page(httpd_req_t *req, const char *msg)
         pe(try_ssid);
         pf(": %s. Back on the saved network.</p>", fail_text(why));
     }
+    if (saved[0]) {
+        pf("<form method=\"post\" action=\"/wifi/forget\">");
+        token_field();
+        pf("<input type=\"submit\" value=\"Forget ");
+        pe(saved);
+        pf("\"></form>");
+    }
+    card_end();
 
+    card("Networks");
     if (sc == WIFI_SCAN_RUNNING) {
         pf("<p>Scanning... this page reloads.</p>");
     } else {
@@ -588,17 +642,17 @@ static esp_err_t wifi_page(httpd_req_t *req, const char *msg)
         pf("<form method=\"post\" action=\"/wifi/join\">");
         token_field();
         if (n) {
-            pf("<table>");
+            pf("<table class=\"list\">");
             for (int i = 0; i < n; i++) {
                 char bars[8];
                 ui_fmt_bars(bars, sizeof(bars), mem->nets[i].rssi);
-                pf("<tr><td><input type=\"radio\" name=\"s\" value=\"");
+                pf("<tr><td><label><input type=\"radio\" name=\"s\" value=\"");
                 pe(mem->nets[i].ssid);
-                pf("\"%s></td><td>", i == 0 ? " checked" : "");
+                pf("\"%s>", i == 0 ? " checked" : "");
                 pe(mem->nets[i].ssid);
-                pf("</td><td>%s%s</td></tr>", bars, mem->nets[i].secured ? " *" : "");
+                pf("</label></td><td><tt>%s</tt>%s</td></tr>", bars, mem->nets[i].secured ? " *" : "");
             }
-            pf("</table>* needs a password<br>");
+            pf("</table><p class=\"mu\">* needs a password</p>");
         }
         pf("Other network:<br><input type=\"text\" name=\"o\" size=\"16\" maxlength=\"32\"><br>"
            "Password:<br><input type=\"password\" name=\"p\" size=\"16\" maxlength=\"64\"><br>"
@@ -607,13 +661,7 @@ static esp_err_t wifi_page(httpd_req_t *req, const char *msg)
         token_field();
         pf("<input type=\"submit\" value=\"%s\"></form>", n ? "Scan again" : "Scan");
     }
-    if (saved[0]) {
-        pf("<form method=\"post\" action=\"/wifi/forget\">");
-        token_field();
-        pf("<input type=\"submit\" value=\"Forget ");
-        pe(saved);
-        pf("\"></form>");
-    }
+    card_end();
     return page_send(req, NULL);
 }
 
@@ -684,8 +732,9 @@ static esp_err_t tz_page(httpd_req_t *req, const char *msg)
 {
     char cur[TZ_MAX + 1];
     tz_copy(cur, sizeof(cur));
-    page_start("Time zone", NULL);
+    page_start("Time zone", NULL, NAV_TZ);
     note(msg);
+    card(NULL);
     pf("<form method=\"post\" action=\"/tz\">");
     token_field();
     pf("POSIX TZ:<br><input type=\"text\" name=\"z\" size=\"20\" maxlength=\"%d\" value=\"", TZ_MAX);
@@ -694,11 +743,13 @@ static esp_err_t tz_page(httpd_req_t *req, const char *msg)
     for (int i = 0; i < tz_zone_count; i++) {
         pf("<option value=\"%s\">%s</option>", tz_zones[i].posix, tz_zones[i].name);
     }
-    pf("</select><br><input type=\"submit\" value=\"Set\"></form><table>");
+    pf("</select><br><input type=\"submit\" value=\"Set\"></form></div>");
+    card("Zones");
+    pf("<table class=\"kv\">");
     for (int i = 0; i < tz_zone_count; i++) {
         pf("<tr><td>%s</td><td>%s</td></tr>", tz_zones[i].name, tz_zones[i].posix);
     }
-    pf("</table>");
+    pf("</table></div>");
     return page_send(req, NULL);
 }
 
@@ -734,19 +785,20 @@ static esp_err_t tz_post_h(httpd_req_t *req)
 static esp_err_t phone_page(httpd_req_t *req, const char *msg)
 {
     phonefile_cached(&mem->pb);
-    page_start("Phone book", NULL);
+    page_start("Phone book", NULL, NAV_PHONE);
     note(msg);
+    card(NULL);
     if (mem->pb.count) {
-        pf("<table>");
+        pf("<table class=\"list pb\">");
         for (int i = 0; i < mem->pb.count; i++) {
             const phonebook_entry *e = &mem->pb.e[i];
             pf("<tr><td>");
             pe(e->number);
             pf("</td><td>");
             pe(e->name);
-            pf("<br>");
+            pf("<br><small>");
             pe(e->host);
-            pf(":%u%s</td><td><form method=\"post\" action=\"/phone/del\">", (unsigned)e->port,
+            pf(":%u%s</small></td><td><form method=\"post\" action=\"/phone/del\">", (unsigned)e->port,
                e->raw ? " raw" : "");
             token_field();
             pf("<input type=\"hidden\" name=\"n\" value=\"");
@@ -762,13 +814,15 @@ static esp_err_t phone_page(httpd_req_t *req, const char *msg)
     token_field();
     pf("<input type=\"hidden\" name=\"v\" value=\"%s\"><input type=\"submit\" value=\"%s\"></form>",
        mem->pb.strict ? "off" : "on", mem->pb.strict ? "Send them to the internet" : "Refuse them");
-    pf("<h4>Add</h4><form method=\"post\" action=\"/phone/add\">");
+    card_end();
+    card("Add");
+    pf("<form method=\"post\" action=\"/phone/add\">");
     token_field();
     pf("Number:<br><input type=\"text\" name=\"n\" size=\"16\" maxlength=\"%d\"><br>"
        "Host:port:<br><input type=\"text\" name=\"h\" size=\"16\" maxlength=\"%d\"><br>"
        "Name:<br><input type=\"text\" name=\"m\" size=\"16\" maxlength=\"%d\"><br>"
-       "<input type=\"checkbox\" name=\"r\" value=\"1\"> Raw, no Telnet<br>"
-       "<input type=\"submit\" value=\"Add\"></form>",
+       "<label><input type=\"checkbox\" name=\"r\" value=\"1\"> Raw, no Telnet</label><br>"
+       "<input type=\"submit\" value=\"Add\"></form></div>",
        PHONEBOOK_NUMBER - 1, PHONEBOOK_HOST + 5, PHONEBOOK_NAME - 1);
     return page_send(req, NULL);
 }
@@ -885,10 +939,10 @@ static esp_err_t phone_strict_h(httpd_req_t *req)
 
 static void list_folder(const char *dir, const char *d, const char *title)
 {
-    pf("<h4>%s</h4>", title);
+    card(title);
     DIR *dp = opendir(dir);
     if (!dp) {
-        pf("<p>Can't open it.</p>");
+        pf("<p>Can't open it.</p></div>");
         return;
     }
     int n = 0;
@@ -903,7 +957,7 @@ static void list_folder(const char *dir, const char *d, const char *title)
             continue;
         }
         if (!n) {
-            pf("<table>");
+            pf("<table class=\"list files\">");
         }
         n++;
         char sz[16], date[20] = "";
@@ -922,29 +976,29 @@ static void list_folder(const char *dir, const char *d, const char *title)
         pf("\">Delete</a></td></tr>");
     }
     closedir(dp);
-    pf(n ? "</table>" : "<p>Empty.</p>");
+    pf(n ? "</table></div>" : "<p>Empty.</p></div>");
 }
 
 // The folder rel on the flash drive ("" for its root): folders link to
 // themselves, files to a download and a copy to the outbox.
 static void list_drive(const char *rel)
 {
-    pf("<h4>Flash drive");
+    pf("<div class=\"card\"><h4>Flash drive");
     if (rel[0]) {
         pf(": ");
         pe(rel);
     }
     pf("</h4>");
     if (!usbhost_acquire()) {
-        pf(usbhost_get_state() == USBHOST_UNREADABLE ? "<p>Can't read the drive (FAT32 or exFAT only).</p>"
-           : "<p>No drive plugged in.</p>");
+        pf(usbhost_get_state() == USBHOST_UNREADABLE ? "<p>Can't read the drive (FAT32 or exFAT only).</p></div>"
+           : "<p>No drive plugged in.</p></div>");
         return;
     }
     snprintf(mem->path, sizeof(mem->path), USBHOST_BASE "/%s", rel);
     DIR *dp = opendir(mem->path);
     if (!dp) {
         usbhost_release();
-        pf("<p>Can't open it.</p>");
+        pf("<p>Can't open it.</p></div>");
         return;
     }
     if (rel[0]) {
@@ -966,7 +1020,7 @@ static void list_drive(const char *rel)
         }
         if (de->d_type == DT_DIR) {
             if (!n++) {
-                pf("<table>");
+                pf("<table class=\"list drive\">");
             }
             pf("<tr><td><a href=\"/files?u=");
             pu(sub);
@@ -981,7 +1035,7 @@ static void list_drive(const char *rel)
             continue;
         }
         if (!n++) {
-            pf("<table>");
+            pf("<table class=\"list drive\">");
         }
         char sz[16];
         ui_fmt_size(sz, sizeof(sz), (uint64_t)(uint32_t)st.st_size);
@@ -1000,8 +1054,11 @@ static void list_drive(const char *rel)
     if (kb != UINT32_MAX) {
         char sz[16];
         ui_fmt_size(sz, sizeof(sz), (uint64_t)kb * 1024);
-        pf("<p>%s free on the drive</p>", sz);
+        pf("<p class=\"mu\">%s free on the drive", sz);
+        space_bar(kb, usbhost_total_kb());
+        pf("</p>");
     }
+    card_end();
 }
 
 static esp_err_t files_page_in(httpd_req_t *req, const char *msg, const char *drive_rel)
@@ -1010,7 +1067,7 @@ static esp_err_t files_page_in(httpd_req_t *req, const char *msg, const char *dr
     if (!take_drive(req, &ret)) {
         return ret;
     }
-    page_start("Files", NULL);
+    page_start("Files", NULL, NAV_FILES);
     note(msg);
     list_folder(STORAGE_INBOX, "in", "Inbox");
     list_folder(STORAGE_OUTBOX, "out", "Outbox");
@@ -1018,13 +1075,17 @@ static esp_err_t files_page_in(httpd_req_t *req, const char *msg, const char *dr
     if (usbhost_mode() == USB_MODE_DRIVE) {
         list_drive(drive_rel);
     }
-    pf("<h4>Upload to the outbox</h4><form method=\"post\" action=\"/up\" enctype=\"multipart/form-data\">");
+    card("Upload to the outbox");
+    pf("<form method=\"post\" action=\"/up\" enctype=\"multipart/form-data\">");
     token_field();
     pf("<input type=\"file\" name=\"f\"><br><input type=\"submit\" value=\"Upload\"></form>");
     uint32_t kb = storage_free_kb();
     if (kb != UINT32_MAX) {
-        pf("<p>%lu KB free</p>", (unsigned long)kb);
+        pf("<p class=\"mu\">%lu KB free", (unsigned long)kb);
+        space_bar(kb, storage_total_kb());
+        pf("</p>");
     }
+    card_end();
     return page_send(req, NULL);
 }
 
@@ -1163,7 +1224,8 @@ static esp_err_t del_get_h(httpd_req_t *req)
     if (!folder_path(d)) {
         return message_page(req, "400 Bad Request", "No such file", "Files on the flash drive can't be deleted here.", "/files");
     }
-    page_start("Delete", NULL);
+    page_start("Delete", NULL, NAV_FILES);
+    card(NULL);
     pf("<p>Delete ");
     pe(name);
     pf(" from the %s?</p><form method=\"post\" action=\"/del\">", strcmp(d, "in") == 0 ? "inbox" : "outbox");
@@ -1171,7 +1233,7 @@ static esp_err_t del_get_h(httpd_req_t *req)
     pf("<input type=\"hidden\" name=\"d\" value=\"%s\"><input type=\"hidden\" name=\"n\" value=\"",
        strcmp(d, "in") == 0 ? "in" : "out");
     pe(name);
-    pf("\"><input type=\"submit\" value=\"Delete\"></form><p><a href=\"/files\">Cancel</a></p>");
+    pf("\"><input type=\"submit\" value=\"Delete\"></form><p><a href=\"/files\">Cancel</a></p></div>");
     return page_send(req, NULL);
 }
 
@@ -1212,14 +1274,15 @@ static esp_err_t cpy_get_h(httpd_req_t *req)
         !web_form_get(mem->query, "n", name, sizeof(name)) || !drive_rel_ok(name)) {
         return message_page(req, "400 Bad Request", "No such file", "That isn't a file on the drive.", "/files");
     }
-    page_start("Copy", NULL);
+    page_start("Copy", NULL, NAV_FILES);
+    card(NULL);
     pf("<p>Copy ");
     pe(name);
     pf(" from the flash drive to the outbox?</p><form method=\"post\" action=\"/cpy\">");
     token_field();
     pf("<input type=\"hidden\" name=\"n\" value=\"");
     pe(name);
-    pf("\"><input type=\"submit\" value=\"Copy\"></form><p><a href=\"/files\">Cancel</a></p>");
+    pf("\"><input type=\"submit\" value=\"Copy\"></form><p><a href=\"/files\">Cancel</a></p></div>");
     return page_send(req, NULL);
 }
 
@@ -1249,8 +1312,12 @@ static esp_err_t cpy_post_h(httpd_req_t *req)
 
 // --- Upload ---
 
+// Write buffer for an upload, in PSRAM, so FatFs gets long writes.
+#define UP_VBUF_SIZE (64 * 1024)
+
 typedef struct {
     FILE *fp;
+    char *vbuf;         // the FILE's buffer, freed after fclose
     bool in_token, in_file, token_ok, done;
     char tok[sizeof(token)];
     size_t tok_len;
@@ -1287,6 +1354,12 @@ static bool up_begin(void *user, const char *field, const char *filename)
     if (!u->fp) {
         u->err = "Couldn't write to the drive.";
         return false;
+    }
+    if (!u->vbuf) {
+        u->vbuf = heap_caps_malloc(UP_VBUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (u->vbuf) {
+        setvbuf(u->fp, u->vbuf, _IOFBF, UP_VBUF_SIZE);
     }
     u->in_file = true;
     u->size = 0;
@@ -1384,6 +1457,7 @@ static esp_err_t up_h(httpd_req_t *req)
         u.err = "There isn't room for that file.";
         r = WEB_MP_ERROR;
     }
+    int64_t t0 = esp_timer_get_time();
     int timeouts = 0;
     while (r == WEB_MP_MORE && left) {
         int n = httpd_req_recv(req, (char *)mem->io, left < IO_SIZE ? left : IO_SIZE);
@@ -1403,6 +1477,8 @@ static esp_err_t up_h(httpd_req_t *req)
         fclose(u.fp);
         u.fp = NULL;
     }
+    free(u.vbuf);
+    u.vbuf = NULL;
     bool ok = u.done && !u.err;
     if (ok && !(outbox_path(u.name) && rename(STORAGE_UPLOAD_TEMP, mem->path) == 0)) {
         u.err = "Couldn't save it.";
@@ -1419,7 +1495,9 @@ static esp_err_t up_h(httpd_req_t *req)
     drop_drive();
     char msg[WEB_NAME_MAX + 40];
     if (ok) {
-        ESP_LOGI(TAG, "upload %s, %lu bytes", mem->path, (unsigned long)u.size);
+        uint32_t ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
+        ESP_LOGI(TAG, "upload %s, %lu bytes, %lu ms, %lu KB/s", mem->path, (unsigned long)u.size,
+                 (unsigned long)ms, (unsigned long)(ms ? (uint64_t)u.size * 1000 / 1024 / ms : 0));
         snprintf(msg, sizeof(msg), "Saved %s, %lu bytes.", mem->path + sizeof(STORAGE_OUTBOX),
                  (unsigned long)u.size);
     } else {
@@ -1437,8 +1515,9 @@ static esp_err_t up_h(httpd_req_t *req)
 
 static esp_err_t pass_page(httpd_req_t *req, const char *msg)
 {
-    page_start("Web password", NULL);
+    page_start("Web password", NULL, NAV_PASS);
     note(msg);
+    card(NULL);
     bool set = web_pass_is_set();
     pf("<p>The pages need it over Wi-Fi, as user %s. Over the PDA's dial-up they don't. %s</p>",
        WEB_USER, set ? "A password is set." : "No password is set, so Wi-Fi can't use them.");
@@ -1448,10 +1527,11 @@ static esp_err_t pass_page(httpd_req_t *req, const char *msg)
        "Again:<br><input type=\"password\" name=\"q\" size=\"16\" maxlength=\"%d\"><br>"
        "<input type=\"submit\" value=\"Set\"></form>", WEB_PASS_MAX, WEB_PASS_MAX);
     if (set) {
-        pf("<form method=\"post\" action=\"/pass\">");
+        pf("<form class=\"off\" method=\"post\" action=\"/pass\">");
         token_field();
         pf("<input type=\"hidden\" name=\"off\" value=\"1\"><input type=\"submit\" value=\"Turn off\"></form>");
     }
+    card_end();
     return page_send(req, NULL);
 }
 
@@ -1499,6 +1579,18 @@ void web_drive_unlock(void)
     if (drive_mx) {
         xSemaphoreGive(drive_mx);
     }
+}
+
+// --- Stylesheet ---
+
+// Served to anyone, so the password and wrong-address pages get it too.
+// It holds nothing private.
+static esp_err_t css_get(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/css");
+    // A new stylesheet comes with a new URL (webcss.h).
+    httpd_resp_set_hdr(req, "Cache-Control", "max-age=31536000");
+    return httpd_resp_send(req, web_css, (ssize_t)web_css_len);
 }
 
 // --- Start ---
@@ -1556,6 +1648,7 @@ void web_start(void)
         {"/cpy", HTTP_POST, cpy_post_h},
         {"/pass", HTTP_GET, pass_get_h},
         {"/pass", HTTP_POST, pass_post_h},
+        {WEB_CSS_URL, HTTP_GET, css_get},
     };
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
         httpd_uri_t u = {.uri = routes[i].uri, .method = routes[i].method, .handler = routes[i].fn};

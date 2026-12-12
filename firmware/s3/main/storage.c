@@ -283,6 +283,40 @@ static bool format(void)
     return true;
 }
 
+// True if the volume is blank (erased) or holds a FAT boot sector whose
+// sector size isn't the wear levelling one, as left by a build with 512-byte
+// sectors. Either way there's nothing on it FatFs can read.
+static bool needs_first_format(void)
+{
+    if (wl == WL_INVALID_HANDLE) {
+        return false;
+    }
+    uint8_t *b = heap_caps_malloc(512, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!b) {
+        return false;
+    }
+    bool format_it = false;
+    esp_err_t err = wl_read(wl, 0, b, 512);
+    bool blank = err == ESP_OK;
+    for (int i = 0; blank && i < 512; i++) {
+        blank = b[i] == 0xff;
+    }
+    if (blank) {
+        ESP_LOGW(TAG, "storage is blank");
+        format_it = true;
+    } else if (err == ESP_OK && b[510] == 0x55 && b[511] == 0xaa &&
+        (b[0] == 0xeb || b[0] == 0xe9)) {
+        unsigned ss = b[11] | b[12] << 8;
+        format_it = (ss == 512 || ss == 1024 || ss == 2048 || ss == 4096) && ss != wl_sector_size(wl);
+        if (format_it) {
+            ESP_LOGW(TAG, "storage has %u-byte sectors, wear levelling has %u", ss,
+                     (unsigned)wl_sector_size(wl));
+        }
+    }
+    free(b);
+    return format_it;
+}
+
 // --- Ownership: the S3 or the USB host ---
 
 static const char *action_text(owner_action a)
@@ -763,8 +797,8 @@ bool storage_init(bool usb_device)
         }
         xQueueSend(free_q, &b, 0);
     }
-    // Never formats by itself: a FAT that won't mount may still hold files,
-    // and a computer can format it over USB.
+    // Only formats by itself when there's nothing readable on it: a FAT that
+    // won't mount may still hold files, and a computer can format it over USB.
     const esp_partition_t *part = partition();
     esp_err_t err = part ? wl_mount(part, &wl) : ESP_ERR_NOT_FOUND;
     if (err != ESP_OK) {
@@ -774,6 +808,17 @@ bool storage_init(bool usb_device)
     if (fat_mount()) {
         after_mount();
         atomic_store(&available, true);
+    } else if (needs_first_format()) {
+        // Erased, or left by an older build whose files can't be read here.
+        ESP_LOGW(TAG, "formatting storage, everything on it goes");
+        if (format()) {
+            after_mount();
+            phonefile_example();
+            atomic_store(&available, true);
+            uis_event("Storage formatted");
+        } else {
+            ESP_LOGE(TAG, "can't format storage; beams are refused");
+        }
     } else {
         ESP_LOGE(TAG, "can't mount storage; beams are refused until \"format yes\"");
     }

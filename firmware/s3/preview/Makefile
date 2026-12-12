@@ -26,4 +26,21 @@ fonts:
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all run fonts clean
+# Web pages: builds main/web.c against web/stub, writes the pages to
+# build/web/html and screenshots them with headless Chromium.
+WEB_OUT ?= /srv/downloads/temp/debug/pollen/web-preview
+WEB_SRCS = web/webpreview.c $(MAIN)/webcss.c $(MAIN)/webform.c $(MAIN)/fatname.c $(MAIN)/uimodel.c $(MAIN)/tzlist.c \
+           $(MAIN)/usbfiles.c $(MAIN)/phonebook.c
+WEB_CFLAGS = -std=gnu99 -O1 -g -Wall -Wextra -Werror -Iweb/stub -I../main -I../../irda
+
+$(BUILD)/webpreview: $(WEB_SRCS) $(MAIN)/web.c $(wildcard $(MAIN)/*.h) $(wildcard web/stub/*.h web/stub/*/*.h)
+	@mkdir -p $(BUILD)
+	$(CC) $(WEB_CFLAGS) -o $@ $(WEB_SRCS)
+
+web: $(BUILD)/webpreview
+	rm -rf $(BUILD)/web && mkdir -p $(BUILD)/web
+	./$(BUILD)/webpreview $(BUILD)/web
+	cat $(BUILD)/web/sizes.txt
+	python3 -I web/shots.py $(BUILD)/web/html $(WEB_OUT)
+
+.PHONY: all run web fonts clean
