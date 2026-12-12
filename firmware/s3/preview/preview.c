@@ -334,9 +334,10 @@ static void sc_pick_list(ui_view *v)
 {
     base(v, SCR_PICK);
     snprintf(v->beam_file, sizeof(v->beam_file), "Vexed.prc");
-    static const char *nicks[] = { "Jo's Palm", "Tungsten T3", "m125" };
+    static const char *nicks[] = { "Jo's Palm", "Palm III", "Palm III" };
+    static const uint32_t addrs[] = { 0x048958a8, 0x7d3e1c0f, 0x2b90a4e6 };
     for (int i = 0; i < 3; i++) {
-        v->us.found[i].addr = 0x1000u + (uint32_t)i;
+        v->us.found[i].addr = addrs[i];
         snprintf(v->us.found[i].nick, sizeof(v->us.found[i].nick), "%s", nicks[i]);
     }
     v->us.found_n = 3;

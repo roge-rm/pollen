@@ -1209,7 +1209,15 @@ static void draw_pick(const ui_view *v)
             list_row(v, i, sel, NULL, "Search again", NULL);
         } else {
             const char *nick = us->found[item].nick[0] ? us->found[item].nick : "No name";
-            list_row(v, i, sel, &icon_right, nick, NULL);
+            // Two PDAs with the same name (Palm OS 4 ones all say "Palm III")
+            // get the end of their IR address to tell them apart.
+            bool same = false;
+            for (int j = 0; j < n && !same; j++) {
+                same = j != item && strcmp(us->found[j].nick, us->found[item].nick) == 0;
+            }
+            char tail[8];
+            snprintf(tail, sizeof(tail), "%04lx", (unsigned long)(us->found[item].addr & 0xffff));
+            list_row(v, i, sel, &icon_right, nick, same ? tail : NULL);
         }
         if (sel) {
             highlight(i);
