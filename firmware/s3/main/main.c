@@ -1605,6 +1605,7 @@ static void cmd_proxy(char *args)
            " %d hosts HTTP only, %lu pictures, %lu blank\n", (unsigned long)st.fetches, (unsigned long)st.errors,
            (unsigned long)st.kb_in, (unsigned long)st.kb_out, st.cached, (unsigned long)st.cache_kb,
            st.http_only, (unsigned long)st.pictures, (unsigned long)st.blanks);
+    printf("proxy: worker stack %d bytes free at lowest\n", st.stack_free);
     if (st.last_error[0]) {
         printf("proxy: last error %s\n", st.last_error);
     }

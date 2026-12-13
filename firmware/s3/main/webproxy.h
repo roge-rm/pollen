@@ -74,6 +74,7 @@ typedef struct {
     int http_only;          // hosts remembered as plain HTTP
     uint32_t pictures;      // converted since boot
     uint32_t blanks;        // pictures sent blank: unknown kind, too big or broken
+    int stack_free;         // least free worker stack in bytes, -1 before start
     char last_error[96];
 } webproxy_state;
 

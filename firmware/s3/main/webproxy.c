@@ -34,11 +34,11 @@ static const char *TAG = "proxy";
 
 #define NVS_NS "pollen"
 #define WORKERS 2
-#define WORKER_STACK 12288      // a TLS handshake needs about 6 KB
+#define WORKER_STACK 32768      // in PSRAM; the filter and URL code keep several 2 KB buffers on the stack
 #define LISTEN_STACK 3072
 #define QUEUE_LEN 4
 #define GO_MAX 4                // /go jobs at once; web.c keeps 6 httpd sockets
-#define HEAD_MAX 8192           // a site's reply head
+#define HEAD_MAX 32768          // a site's reply head; Wikipedia articles send about 9.5 KB
 #define REQ_MAX 4096            // a browser's request head
 #define BODY_MAX 16384          // form data from the PDA
 #define IO_SIZE 4096
@@ -59,8 +59,8 @@ static const char *TAG = "proxy";
 #define FETCH_MS 90000          // a whole fetch from the site, redirects too
 #define PDA_SEND_MS 60000       // a 30 KB part over IR takes about 6 s
 
-static const char UA[] = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) "
-                         "Chrome/124.0.0.0 Mobile Safari/537.36";
+// An honest name: sites like Wikimedia block programs that claim to be a browser.
+static const char UA[] = "Pollen/1.0 (web proxy for old browsers)";
 static const char SEARCH[] = "https://html.duckduckgo.com/html/?q=";
 
 typedef enum { JOB_PROXY, JOB_GO } job_kind;
@@ -150,6 +150,7 @@ static volatile uint8_t pictures = WEBPROXY_PICTURES_GREY;
 static volatile uint16_t pic_width = 160;
 static volatile uint8_t page_kb = 30;
 static SemaphoreHandle_t pic_lock;          // one picture conversion at a time
+static TaskHandle_t workers[WORKERS];
 static char last_error[96];                 // under lock
 
 static int64_t now_ms(void)
@@ -353,6 +354,8 @@ static int until(const reply *r, int ms)
 
 static int site_read(reply *r, void *buf, size_t n)
 {
+    // A tick for core 0's idle task: filtering and pictures run between reads that may never block.
+    vTaskDelay(1);
     int ms = until(r, READ_MS);
     return ms ? conn_read(&r->c, buf, n, ms) : -1;
 }
@@ -962,8 +965,8 @@ static void serve_html(wctx *w, reply *r, const uint8_t *first, size_t first_len
         pda_page(w, 503, "Out of memory", "<p>Pollen ran out of memory for this page.</p>");
         return;
     }
-    ESP_LOGI(TAG, "#%lu %s: %u bytes, %u filtered, %d parts", (unsigned long)p->id, w->host, (unsigned)raw,
-             (unsigned)w->out_len, p->nparts);
+    ESP_LOGI(TAG, "#%lu %s: status %d, %u bytes, %u filtered, %d parts", (unsigned long)p->id, w->host,
+             r->status, (unsigned)raw, (unsigned)w->out_len, p->nparts);
     page_add(p);
     send_part(w, p, 1, r->status);
     page_put(p);
@@ -1595,6 +1598,15 @@ void webproxy_status(webproxy_state *st)
     st->http_only = http_only_n;
     memcpy(st->last_error, last_error, sizeof(st->last_error));
     portEXIT_CRITICAL(&lock);
+    st->stack_free = -1;
+    for (int i = 0; i < WORKERS; i++) {
+        if (workers[i]) {
+            int f = (int)uxTaskGetStackHighWaterMark(workers[i]);   // bytes on ESP-IDF
+            if (st->stack_free < 0 || f < st->stack_free) {
+                st->stack_free = f;
+            }
+        }
+    }
     if (cache_lock) {
         size_t bytes = 0;
         xSemaphoreTake(cache_lock, portMAX_DELAY);
@@ -1650,7 +1662,7 @@ bool webproxy_init(void)
         w->pda = -1;
         w->r.c.fd = -1;
         // Core 0, away from the irda task; under the bbs task like tls.
-        if (xTaskCreatePinnedToCoreWithCaps(worker_task, "proxy", WORKER_STACK, w, 3, NULL, 0,
+        if (xTaskCreatePinnedToCoreWithCaps(worker_task, "proxy", WORKER_STACK, w, 3, &workers[i], 0,
                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
             return false;
         }
