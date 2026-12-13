@@ -258,6 +258,12 @@ int tlspsk_conf(mbedtls_ssl_config *conf, tlspsk_peer *peer, tlspsk_rng rng, voi
 
 int tlspsk_handshake(mbedtls_ssl_context *ssl, tlspsk_peer *peer)
 {
+    // ESP-IDF's dynamic buffer option replaces mbedtls_ssl_setup with its
+    // own handshake init, which leaves the ticket count at 0, so no tickets
+    // go out. Set it from the config before the ClientHello is read.
+    if (ssl->handshake && ssl->state <= MBEDTLS_SSL_CLIENT_HELLO) {
+        ssl->handshake->new_session_tickets_count = ssl->conf->new_session_tickets_count;
+    }
     while (ssl->state != MBEDTLS_SSL_HANDSHAKE_OVER) {
         // mbedTLS sets resume once it has picked a ticket; that ticket's
         // device is the peer.
