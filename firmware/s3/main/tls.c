@@ -395,16 +395,18 @@ static int bio_recv(void *ctx, unsigned char *buf, size_t len)
     return errno == ECONNRESET ? MBEDTLS_ERR_NET_CONN_RESET : MBEDTLS_ERR_NET_RECV_FAILED;
 }
 
-// Lookup and TCP connect to the request's host, within ms. Returns the
-// socket, or -1 with *e and *text set.
-static int open_server(session *s, int ms, tls_err *e, const char **text)
+// Lookup and nonblocking TCP connect to host:port, within ms. Returns the
+// socket, or -1 with *e and *text set and *so the connect errno (0 if it
+// didn't get that far).
+static int tcp_open(const char *host, uint16_t port, int ms, tls_err *e, const char **text, int *so_out)
 {
     int64_t end = now_ms() + ms;
-    char port[8];
-    snprintf(port, sizeof(port), "%u", (unsigned)s->port);
+    char portstr[8];
+    snprintf(portstr, sizeof(portstr), "%u", (unsigned)port);
     struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM};
     struct addrinfo *ai = NULL;
-    if (getaddrinfo(s->host, port, &hints, &ai) != 0 || !ai) {
+    *so_out = 0;
+    if (getaddrinfo(host, portstr, &hints, &ai) != 0 || !ai) {
         *e = TLS_ERR_DNS;
         *text = "name not found";
         return -1;
@@ -424,6 +426,7 @@ static int open_server(session *s, int ms, tls_err *e, const char **text)
         int64_t left = end - now_ms();
         if (left <= 0 || !wait_fd(fd, true, (int)left)) {
             close(fd);
+            *so_out = ETIMEDOUT;
             *e = TLS_ERR_TIMEOUT;
             *text = "no answer from the server";
             return -1;
@@ -433,9 +436,21 @@ static int open_server(session *s, int ms, tls_err *e, const char **text)
     }
     if (so) {
         close(fd);
+        *so_out = so;
         *e = tls_err_for_connect(so);
         *text = *e == TLS_ERR_NOWIFI ? "no route out" : so == ECONNREFUSED ? "connection refused"
                 : "couldn't connect";
+        return -1;
+    }
+    return fd;
+}
+
+// The server leg for a session: tcp_open plus keepalive.
+static int open_server(session *s, int ms, tls_err *e, const char **text)
+{
+    int so;
+    int fd = tcp_open(s->host, s->port, ms, e, text, &so);
+    if (fd < 0) {
         return -1;
     }
     int one = 1, idle = KEEP_IDLE, intvl = KEEP_INTVL, cnt = KEEP_CNT;
@@ -466,38 +481,40 @@ static const char *tls_fail_text(int ret)
     }
 }
 
-// TLS setup and handshake, within ms. False with *e and *text set.
-static bool handshake(session *s, int ms, tls_err *e, const char **text)
+// Client TLS setup and handshake over *fd (connected, nonblocking), within
+// ms. drbg must be seeded. False with *err, *e and *text set.
+static bool client_handshake(mbedtls_ssl_context *ssl, mbedtls_ssl_config *conf, mbedtls_ctr_drbg_context *drbg,
+                             int *fd, const char *host, int ms, int *err, tls_err *e, const char **text)
 {
-    int r = mbedtls_ssl_config_defaults(&s->conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
+    int r = mbedtls_ssl_config_defaults(conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
                                         MBEDTLS_SSL_PRESET_DEFAULT);
     if (!r) {
         // Always verified, against the bundle and the name.
-        mbedtls_ssl_conf_authmode(&s->conf, MBEDTLS_SSL_VERIFY_REQUIRED);
-        mbedtls_ssl_conf_rng(&s->conf, mbedtls_ctr_drbg_random, &s->drbg);
-        mbedtls_ssl_conf_min_tls_version(&s->conf, MBEDTLS_SSL_VERSION_TLS1_2);
+        mbedtls_ssl_conf_authmode(conf, MBEDTLS_SSL_VERIFY_REQUIRED);
+        mbedtls_ssl_conf_rng(conf, mbedtls_ctr_drbg_random, drbg);
+        mbedtls_ssl_conf_min_tls_version(conf, MBEDTLS_SSL_VERSION_TLS1_2);
         // TLS 1.3 is built in for port 4444 only; the server leg stays as
         // it was.
-        mbedtls_ssl_conf_max_tls_version(&s->conf, MBEDTLS_SSL_VERSION_TLS1_2);
-        r = esp_crt_bundle_attach(&s->conf) == ESP_OK ? 0 : MBEDTLS_ERR_SSL_ALLOC_FAILED;
+        mbedtls_ssl_conf_max_tls_version(conf, MBEDTLS_SSL_VERSION_TLS1_2);
+        r = esp_crt_bundle_attach(conf) == ESP_OK ? 0 : MBEDTLS_ERR_SSL_ALLOC_FAILED;
     }
     if (!r) {
-        r = mbedtls_ssl_setup(&s->ssl, &s->conf);
+        r = mbedtls_ssl_setup(ssl, conf);
     }
     if (!r) {
         // SNI and the name the certificate must carry.
-        r = mbedtls_ssl_set_hostname(&s->ssl, s->host);
+        r = mbedtls_ssl_set_hostname(ssl, host);
     }
     if (r) {
-        s->err = r;
+        *err = r;
         *e = TLS_ERR_TLS;
         *text = tls_fail_text(r);
         return false;
     }
-    mbedtls_ssl_set_bio(&s->ssl, &s->srv, bio_send, bio_recv, NULL);
+    mbedtls_ssl_set_bio(ssl, fd, bio_send, bio_recv, NULL);
     int64_t end = now_ms() + ms;
     bool timed_out = false;
-    while ((r = mbedtls_ssl_handshake(&s->ssl)) != 0) {
+    while ((r = mbedtls_ssl_handshake(ssl)) != 0) {
         if (r != MBEDTLS_ERR_SSL_WANT_READ && r != MBEDTLS_ERR_SSL_WANT_WRITE) {
             break;
         }
@@ -506,21 +523,26 @@ static bool handshake(session *s, int ms, tls_err *e, const char **text)
             timed_out = true;
             break;
         }
-        wait_fd(s->srv, r == MBEDTLS_ERR_SSL_WANT_WRITE, left < 1000 ? (int)left : 1000);
+        wait_fd(*fd, r == MBEDTLS_ERR_SSL_WANT_WRITE, left < 1000 ? (int)left : 1000);
     }
     if (r == 0) {
         return true;
     }
-    s->err = r;
+    *err = r;
     *e = tls_err_for_handshake(r, timed_out);
     if (*e == TLS_ERR_CERT) {
-        *text = tls_cert_why(mbedtls_ssl_get_verify_result(&s->ssl));
+        *text = tls_cert_why(mbedtls_ssl_get_verify_result(ssl));
     } else if (*e == TLS_ERR_TIMEOUT) {
         *text = "TLS handshake timed out";
     } else {
         *text = tls_fail_text(r);
     }
     return false;
+}
+
+static bool handshake(session *s, int ms, tls_err *e, const char **text)
+{
+    return client_handshake(&s->ssl, &s->conf, &s->drbg, &s->srv, s->host, ms, &s->err, e, text);
 }
 
 static bool call_gone(const slot *sl)
@@ -887,6 +909,132 @@ static void listen_task(void *arg)
         slots[i].peer = peer.sin_addr.s_addr;
         slots[i].id = id;
         xTaskNotifyGive(slots[i].task);
+    }
+}
+
+// --- TLS client for the web proxy (tls.h) ---
+
+struct tls_conn {
+    mbedtls_ssl_context ssl;
+    mbedtls_ssl_config conf;
+    mbedtls_ctr_drbg_context drbg;
+    mbedtls_entropy_context entropy;
+    int fd;
+    int err;
+};
+
+int tls_tcp_open(const char *host, uint16_t port, int ms, tls_err *e, const char **text, int *so)
+{
+    return tcp_open(host, port, ms, e, text, so);
+}
+
+static void conn_free(tls_conn *c)
+{
+    mbedtls_ssl_free(&c->ssl);
+    mbedtls_ssl_config_free(&c->conf);
+    mbedtls_ctr_drbg_free(&c->drbg);
+    mbedtls_entropy_free(&c->entropy);
+    if (c->fd >= 0) {
+        close(c->fd);
+    }
+    heap_caps_free(c);
+}
+
+tls_conn *tls_conn_start(int fd, const char *host, int ms, tls_err *e, const char **text, int *err)
+{
+    *err = 0;
+    if (time(NULL) < TLS_CLOCK_MIN) {
+        close(fd);
+        *e = TLS_ERR_CLOCK;
+        *text = "clock not set";
+        return NULL;
+    }
+    tls_conn *c = heap_caps_calloc(1, sizeof(*c), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!c) {
+        close(fd);
+        *e = TLS_ERR_TLS;
+        *text = "out of memory";
+        return NULL;
+    }
+    mbedtls_ssl_init(&c->ssl);
+    mbedtls_ssl_config_init(&c->conf);
+    mbedtls_ctr_drbg_init(&c->drbg);
+    mbedtls_entropy_init(&c->entropy);
+    c->fd = fd;
+    if (mbedtls_ctr_drbg_seed(&c->drbg, mbedtls_entropy_func, &c->entropy,
+                              (const unsigned char *)"pollen web", 10) != 0) {
+        conn_free(c);
+        *e = TLS_ERR_TLS;
+        *text = "no random numbers";
+        return NULL;
+    }
+    if (!client_handshake(&c->ssl, &c->conf, &c->drbg, &c->fd, host, ms, &c->err, e, text)) {
+        *err = c->err;
+        conn_free(c);
+        return NULL;
+    }
+    return c;
+}
+
+int tls_conn_read(tls_conn *c, void *buf, size_t n, int ms)
+{
+    int64_t end = now_ms() + ms;
+    for (;;) {
+        int r = mbedtls_ssl_read(&c->ssl, buf, n);
+        if (r > 0) {
+            return r;
+        }
+        // Many servers close without close_notify; the HTTP length tells
+        // the caller whether the body was whole.
+        if (r == 0 || r == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || r == MBEDTLS_ERR_SSL_CONN_EOF) {
+            return 0;
+        }
+        if (r != MBEDTLS_ERR_SSL_WANT_READ && r != MBEDTLS_ERR_SSL_WANT_WRITE) {
+            c->err = r;
+            return -1;
+        }
+        int64_t left = end - now_ms();
+        if (left <= 0) {
+            return -1;
+        }
+        wait_fd(c->fd, r == MBEDTLS_ERR_SSL_WANT_WRITE, left < 1000 ? (int)left : 1000);
+    }
+}
+
+bool tls_conn_write(tls_conn *c, const void *buf, size_t n, int ms)
+{
+    int64_t end = now_ms() + ms;
+    const uint8_t *p = buf;
+    while (n) {
+        int r = mbedtls_ssl_write(&c->ssl, p, n);
+        if (r > 0) {
+            p += r;
+            n -= (size_t)r;
+            continue;
+        }
+        if (r != MBEDTLS_ERR_SSL_WANT_READ && r != MBEDTLS_ERR_SSL_WANT_WRITE) {
+            c->err = r;
+            return false;
+        }
+        int64_t left = end - now_ms();
+        if (left <= 0) {
+            return false;
+        }
+        wait_fd(c->fd, r == MBEDTLS_ERR_SSL_WANT_WRITE, left < 1000 ? (int)left : 1000);
+    }
+    return true;
+}
+
+int tls_conn_error(const tls_conn *c)
+{
+    return c->err;
+}
+
+void tls_conn_close(tls_conn *c)
+{
+    if (c) {
+        mbedtls_ssl_close_notify(&c->ssl);
+        conn_free(c);
     }
 }
 

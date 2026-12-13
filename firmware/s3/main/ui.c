@@ -47,6 +47,7 @@
 #include "led_model.h"
 #include "pair.h"
 #include "tls.h"
+#include "webproxy.h"
 #include "wifi.h"
 #include "usbfiles.h"
 #include "usbhost.h"
@@ -1160,6 +1161,10 @@ static bool draw_view(void)
         v->led = led_get_setting();
         v->tls_on = tls_offload_on();
         v->plain_on = tls_plain_allowed();
+        v->proxy_on = webproxy_on();
+        v->proxy_pics = (uint8_t)webproxy_pictures();
+        v->proxy_picw = (uint16_t)webproxy_picture_width();
+        v->proxy_page_kb = (uint8_t)webproxy_page_kb();
         v->ndev = pair_count();
         v->set_group = set_group;
         break;
@@ -1351,6 +1356,28 @@ static void press_setting(void)
             message("Couldn't save it", "", SCR_SETTINGS);
         }
         break;
+    case SET_PROXY:
+        if (!webproxy_set(!webproxy_on())) {
+            message("Couldn't save it", "", SCR_SETTINGS);
+        }
+        break;
+    case SET_PROXY_PICS:
+        if (!webproxy_set_pictures((webproxy_pictures_mode)((webproxy_pictures() + 1) % 3))) {
+            message("Couldn't save it", "", SCR_SETTINGS);
+        }
+        break;
+    case SET_PROXY_PICW:
+        if (!webproxy_set_picture_width(webproxy_picture_width() == 160 ? 320 : 160)) {
+            message("Couldn't save it", "", SCR_SETTINGS);
+        }
+        break;
+    case SET_PROXY_PAGE: {
+        int kb = webproxy_page_kb();
+        if (!webproxy_set_page_kb(kb == 16 ? 30 : kb == 30 ? 60 : 16)) {
+            message("Couldn't save it", "", SCR_SETTINGS);
+        }
+        break;
+    }
     case SET_USBMODE:
         usb_mode_next = usbhost_mode() == USB_MODE_DRIVE ? USB_MODE_COMPUTER : USB_MODE_DRIVE;
         confirm(ACT_USB_MODE, SCR_SETTINGS);

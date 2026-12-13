@@ -385,6 +385,9 @@ static void settings_data(ui_view *v)
     v->contrast = 2;
     v->led = 1;
     v->ndev = 2;
+    v->proxy_pics = 1;
+    v->proxy_picw = 160;
+    v->proxy_page_kb = 30;
 }
 
 // The list of groups.
@@ -417,6 +420,15 @@ static void sc_settings_dialup(ui_view *v)
 {
     group(v, SG_DIALUP, 1);
     v->tls_on = true;
+}
+
+// The web proxy rows, scrolled down.
+static void sc_settings_proxy(ui_view *v)
+{
+    group(v, SG_DIALUP, 6);
+    v->tls_on = true;
+    v->proxy_on = true;
+    v->proxy_pics = 2;
 }
 
 static void sc_settings_files(ui_view *v)
@@ -925,6 +937,7 @@ static const scenario scenarios[] = {
     { "settings", sc_settings, NULL },
     { "settings-wifi", sc_settings_wifi, NULL },
     { "settings-dialup", sc_settings_dialup, NULL },
+    { "settings-proxy", sc_settings_proxy, NULL },
     { "settings-files", sc_settings_files, NULL },
     { "settings-screen", sc_settings_screen, NULL },
     { "settings-clock", sc_settings_clock, NULL },

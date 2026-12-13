@@ -15,6 +15,7 @@
 #define TLS_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #define TLS_PORT 4443
@@ -42,5 +43,26 @@ bool tls_plain_on(void);
 bool tls_plain_set(bool on);
 // Whether 4443 takes requests now: no devices paired, or the setting on.
 bool tls_plain_allowed(void);
+
+// TLS client for the web proxy, with the same checks as the offload:
+// verified against the cert bundle and the name, TLS 1.2, mbedTLS in PSRAM.
+// Any task with a stack of 8 KB or more; a connection is used by one task.
+#include "tlsreq.h"
+
+typedef struct tls_conn tls_conn;
+
+// Lookup and TCP connect within ms. Returns the socket (nonblocking), or -1
+// with *e and *text set and *so the connect errno (ECONNREFUSED, ETIMEDOUT
+// for no answer, 0 for a lookup failure).
+int tls_tcp_open(const char *host, uint16_t port, int ms, tls_err *e, const char **text, int *so);
+// Handshake over fd within ms; the connection owns fd from here, also on
+// failure. CLOCK when the clock isn't set. *err is mbedTLS's code, or 0.
+tls_conn *tls_conn_start(int fd, const char *host, int ms, tls_err *e, const char **text, int *err);
+// Bytes read, 0 at the end, -1 for an error or nothing within ms.
+int tls_conn_read(tls_conn *c, void *buf, size_t n, int ms);
+bool tls_conn_write(tls_conn *c, const void *buf, size_t n, int ms);
+int tls_conn_error(const tls_conn *c);
+// close_notify, close and free. NULL is fine.
+void tls_conn_close(tls_conn *c);
 
 #endif

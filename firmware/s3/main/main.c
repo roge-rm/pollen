@@ -11,6 +11,7 @@
 // sets up Wi-Fi. The storage partition is also a USB drive; storage.h says
 // who has it when.
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
@@ -26,6 +27,7 @@
 #include "led.h"
 #include "pair.h"
 #include "tls.h"
+#include "webproxy.h"
 #include "tlsreq.h"
 #include "driver/uart.h"
 #include "driver/uart_vfs.h"
@@ -1558,6 +1560,56 @@ static void cmd_tls(char *args)
            pair_count());
 }
 
+// proxy [on|off], proxy pictures off|grey|colour, proxy width 160|320,
+// proxy page 16|30|60: the web proxy for the PDA's browser, saved to NVS,
+// and how it's doing.
+static void cmd_proxy(char *args)
+{
+    static const char *const pics[] = {"off", "grey", "colour"};
+    char *argv[3];
+    int n = cmdargs_split(args, argv, NULL, 3);
+    int pic = -1;
+    if (n == 2 && !strcmp(argv[0], "pictures")) {
+        for (int i = 0; i < 3; i++) {
+            if (!strcmp(argv[1], pics[i])) {
+                pic = i;
+            }
+        }
+    }
+    bool width = n == 2 && !strcmp(argv[0], "width") && (!strcmp(argv[1], "160") || !strcmp(argv[1], "320"));
+    bool pagekb = n == 2 && !strcmp(argv[0], "page") &&
+                  (!strcmp(argv[1], "16") || !strcmp(argv[1], "30") || !strcmp(argv[1], "60"));
+    bool onoff = n == 1 && (!strcmp(argv[0], "on") || !strcmp(argv[0], "off"));
+    if (n < 0 || (n > 0 && pic < 0 && !width && !pagekb && !onoff)) {
+        printf("usage: proxy [on | off | pictures off|grey|colour | width 160|320 | page 16|30|60]\n");
+        return;
+    }
+    bool saved = true;
+    if (onoff) {
+        saved = webproxy_set(strcmp(argv[0], "on") == 0);
+    } else if (pic >= 0) {
+        saved = webproxy_set_pictures((webproxy_pictures_mode)pic);
+    } else if (width) {
+        saved = webproxy_set_picture_width(strcmp(argv[1], "320") ? 160 : 320);
+    } else if (pagekb) {
+        saved = webproxy_set_page_kb(atoi(argv[1]));
+    }
+    if (!saved) {
+        printf("proxy: couldn't save it\n");
+    }
+    webproxy_state st;
+    webproxy_status(&st);
+    printf("proxy: %s, port %d and /go, pages of %d KB, pictures %s %d px wide, %d fetching\n", st.on ? "on" : "off",
+           WEBPROXY_PORT, webproxy_page_kb(), pics[webproxy_pictures()], webproxy_picture_width(), st.busy);
+    printf("proxy: %lu fetches, %lu errors, %lu KB in, %lu KB out, %d pages cached (%lu KB),"
+           " %d hosts HTTP only, %lu pictures, %lu blank\n", (unsigned long)st.fetches, (unsigned long)st.errors,
+           (unsigned long)st.kb_in, (unsigned long)st.kb_out, st.cached, (unsigned long)st.cache_kb,
+           st.http_only, (unsigned long)st.pictures, (unsigned long)st.blanks);
+    if (st.last_error[0]) {
+        printf("proxy: last error %s\n", st.last_error);
+    }
+}
+
 // devices, devices rm NAME, devices mv NAME NEW: devices paired for the
 // secure IR link. Pairing is in Settings, since the key goes on the screen.
 static void cmd_devices(char *args)
@@ -1637,12 +1689,14 @@ static void run_command(char *line)
         cmd_webpass(args);
     } else if (strcmp(line, "tls") == 0) {
         cmd_tls(args);
+    } else if (strcmp(line, "proxy") == 0) {
+        cmd_proxy(args);
     } else if (strcmp(line, "devices") == 0) {
         cmd_devices(args);
     } else if (*line) {
         printf("commands: ls, send PATH [ADDR], cancel, format yes, usb, usbmode [computer | drive],"
                " wifi [SSID PASSWORD | off], tz [TZ], net, phone, input, webpass [PASSWORD | off],"
-               " tls [on | off], tls plain [on | off], devices [rm NAME | mv NAME NEW]\n");
+               " tls [on | off], tls plain [on | off], proxy [on | off | pictures off|grey|colour | width 160|320 | page 16|30|60], devices [rm NAME | mv NAME NEW]\n");
     }
 }
 
@@ -1791,6 +1845,9 @@ void app_main(void)
     wifi_init();
     if (ppp_ok && !tls_offload_init()) {
         ESP_LOGE(TAG, "TLS offload: out of memory");
+    }
+    if (ppp_ok && !webproxy_init()) {
+        ESP_LOGE(TAG, "web proxy: out of memory");
     }
     ESP_LOGI(TAG, "free heap %u bytes internal, %u PSRAM",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),

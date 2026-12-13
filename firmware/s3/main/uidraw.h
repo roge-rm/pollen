@@ -71,7 +71,7 @@ typedef enum {
 
 // Settings items. Each belongs to one group, listed by ui_set_items.
 enum {
-    SET_INBOX, SET_WIFI, SET_FORGET, SET_TZ, SET_DATE, SET_WEBPASS, SET_PHONE, SET_TLS, SET_PLAIN, SET_SAVER, SET_SAVER_T, SET_TIMEOUT, SET_CONTRAST, SET_LED, SET_USBMODE, SET_SAVETO, SET_FORMAT,
+    SET_INBOX, SET_WIFI, SET_FORGET, SET_TZ, SET_DATE, SET_WEBPASS, SET_PHONE, SET_TLS, SET_PLAIN, SET_PROXY, SET_PROXY_PICS, SET_PROXY_PICW, SET_PROXY_PAGE, SET_SAVER, SET_SAVER_T, SET_TIMEOUT, SET_CONTRAST, SET_LED, SET_USBMODE, SET_SAVETO, SET_FORMAT,
     SET_COUNT,
 };
 
@@ -171,6 +171,10 @@ typedef struct {
     uint8_t led;
     bool tls_on;                        // TLS offload for pMail
     bool plain_on;                      // plain TLS1 on 4443 takes requests
+    bool proxy_on;                      // web proxy for the PDA's browser
+    uint8_t proxy_pics;                 // 0 off, 1 grey, 2 colour
+    uint16_t proxy_picw;                // picture width in pixels, 160 or 320
+    uint8_t proxy_page_kb;              // page part size, 16, 30 or 60
     int ndev;                           // paired devices
     int set_group;                      // the settings group open, or SG_NONE
 

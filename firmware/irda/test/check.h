@@ -50,5 +50,11 @@ void test_saver(void);
 void test_usbfiles(void);
 void test_tlsreq(void);
 void test_pairlist(void);
+void test_charset(void);
+void test_urlx(void);
+void test_httpx(void);
+void test_htmlfilter(void);
+void test_pagesplit(void);
+void test_picture(void);
 
 #endif

@@ -44,4 +44,37 @@ web: $(BUILD)/webpreview
 	cat $(BUILD)/web/sizes.txt
 	python3 -I web/shots.py $(BUILD)/web/html $(WEB_OUT)
 
-.PHONY: all run web fonts clean
+# Web proxy filter: builds proxytool, which runs a saved page through the
+# filter and page split, or turns a picture into the GIF the PDA gets.
+# Run it as
+#   build/proxytool PAGE.html URL $(PROXY_OUT)/NAME [go|proxy] [charset] [page KB] [pictures width]
+#   build/proxytool pic PICTURE OUT.gif [grey|colour] [width]
+# JPEGs need esp_jpeg in ../managed_components (idf.py fetches it).
+PROXY_OUT ?= /srv/downloads/temp/debug/pollen/proxy
+PROXY_SRCS = proxy.c $(MAIN)/htmlfilter.c $(MAIN)/charset.c $(MAIN)/urlx.c $(MAIN)/pagesplit.c \
+             $(MAIN)/picture.c $(MAIN)/picscale.c $(MAIN)/picdither.c $(MAIN)/gifenc.c $(MAIN)/gifdec.c
+PROXY_HDRS = $(MAIN)/htmlfilter.h $(MAIN)/charset.h $(MAIN)/urlx.h $(MAIN)/pagesplit.h \
+             $(MAIN)/picture.h $(MAIN)/picscale.h $(MAIN)/picdither.h $(MAIN)/gifenc.h $(MAIN)/gifdec.h
+PNGLE = ../components/pngle
+TJPGD = ../managed_components/espressif__esp_jpeg/tjpgd
+PIC_INC = -Ipic -I$(PNGLE) -I$(TJPGD)
+# The decoders from elsewhere, built as they are without our warnings.
+PIC_LIBS = $(BUILD)/pngle.o $(BUILD)/miniz.o $(BUILD)/tjpgd.o
+
+$(BUILD)/pngle.o: $(PNGLE)/pngle.c $(PNGLE)/pngle.h
+	@mkdir -p $(BUILD)
+	$(CC) -O1 -g -w -DPNGLE_NO_GAMMA_CORRECTION -c -o $@ $<
+$(BUILD)/miniz.o: $(PNGLE)/miniz.c
+	@mkdir -p $(BUILD)
+	$(CC) -O1 -g -w -c -o $@ $<
+$(BUILD)/tjpgd.o: $(TJPGD)/tjpgd.c pic/sdkconfig.h
+	@mkdir -p $(BUILD)
+	$(CC) -O1 -g -w -Ipic -c -o $@ $<
+
+$(BUILD)/proxytool: $(PROXY_SRCS) $(PROXY_HDRS) $(PIC_LIBS)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(PIC_INC) -o $@ $(PROXY_SRCS) $(PIC_LIBS)
+
+proxy: $(BUILD)/proxytool
+
+.PHONY: all run web fonts clean proxy

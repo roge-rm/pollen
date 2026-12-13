@@ -33,6 +33,7 @@
 #include "bbs.h"
 #include "pair.h"
 #include "tls.h"
+#include "webproxy.h"
 #include "uistate.h"
 #include "uimodel.h"
 #include "tzlist.h"
@@ -596,6 +597,34 @@ static esp_err_t status_page(httpd_req_t *req, const char *msg)
            plain ? "off" : "on", plain ? "Turn off" : "Turn on");
     }
     card_end();
+    bool proxy = webproxy_on();
+    card("Web proxy");
+    pf("<p>Web proxy, for the PDA's browser: %s.</p><form method=\"post\" action=\"/proxy\">", proxy ? "on" : "off");
+    token_field();
+    pf("<input type=\"hidden\" name=\"v\" value=\"%s\"><input type=\"submit\" value=\"%s\"></form>",
+       proxy ? "off" : "on", proxy ? "Turn off" : "Turn on");
+    static const char *const pics[] = {"off", "grey", "colour"};
+    static const char *const pic_names[] = {"Off", "Grey", "Colour"};
+    int pic = webproxy_pictures();
+    int picw = webproxy_picture_width();
+    int page_kb = webproxy_page_kb();
+    pf("<form method=\"post\" action=\"/proxy/set\">");
+    token_field();
+    pf("Pictures:<br><select name=\"p\">");
+    for (int i = 0; i < 3; i++) {
+        pf("<option value=\"%s\"%s>%s</option>", pics[i], i == pic ? " selected" : "", pic_names[i]);
+    }
+    pf("</select><br>Picture width:<br><select name=\"w\">");
+    pf("<option value=\"160\"%s>160</option>", picw == 160 ? " selected" : "");
+    pf("<option value=\"320\"%s>320</option>", picw == 320 ? " selected" : "");
+    pf("</select><br>Page size:<br><select name=\"k\">");
+    static const int kbs[] = {16, 30, 60};
+    for (int i = 0; i < 3; i++) {
+        pf("<option value=\"%d\"%s>%d KB</option>", kbs[i], kbs[i] == page_kb ? " selected" : "", kbs[i]);
+    }
+    pf("</select><br><input type=\"submit\" value=\"Save\"></form>");
+    pf("<p><a href=\"/go\">Open a web page</a></p>");
+    card_end();
     card("Paired devices");
     if (ndev) {
         pf("<table class=\"list devs\">");
@@ -664,6 +693,46 @@ static esp_err_t plain_post_h(httpd_req_t *req)
         return status_page(req, "Couldn't save it.");
     }
     return status_page(req, on ? "Unsecured TLS1 is on." : "Unsecured TLS1 is off.");
+}
+
+static esp_err_t proxy_post_h(httpd_req_t *req)
+{
+    esp_err_t ret = ESP_OK;
+    if (!changing_form(req, &ret)) {
+        return ret;
+    }
+    char v[4];
+    if (!web_form_get(mem->body, "v", v, sizeof(v)) || (strcmp(v, "on") && strcmp(v, "off"))) {
+        return status_page(req, NULL);
+    }
+    bool on = strcmp(v, "on") == 0;
+    if (!webproxy_set(on)) {
+        return status_page(req, "Couldn't save it.");
+    }
+    return status_page(req, on ? "Web proxy is on." : "Web proxy is off.");
+}
+
+// Pictures, picture width and page size, all from one form.
+static esp_err_t proxy_set_h(httpd_req_t *req)
+{
+    esp_err_t ret = ESP_OK;
+    if (!changing_form(req, &ret)) {
+        return ret;
+    }
+    char p[8], w[4], k[4];
+    int pic = -1;
+    if (web_form_get(mem->body, "p", p, sizeof(p))) {
+        pic = !strcmp(p, "off") ? WEBPROXY_PICTURES_OFF : !strcmp(p, "grey") ? WEBPROXY_PICTURES_GREY
+              : !strcmp(p, "colour") ? WEBPROXY_PICTURES_COLOUR : -1;
+    }
+    if (pic < 0 || !web_form_get(mem->body, "w", w, sizeof(w)) || (strcmp(w, "160") && strcmp(w, "320")) ||
+        !web_form_get(mem->body, "k", k, sizeof(k)) || (strcmp(k, "16") && strcmp(k, "30") && strcmp(k, "60"))) {
+        return status_page(req, NULL);
+    }
+    bool ok = webproxy_set_pictures((webproxy_pictures_mode)pic);
+    ok = webproxy_set_picture_width(atoi(w)) && ok;
+    ok = webproxy_set_page_kb(atoi(k)) && ok;
+    return status_page(req, ok ? "Web proxy settings saved." : "Couldn't save it.");
 }
 
 // The answer to a change to paired devices.
@@ -1715,6 +1784,21 @@ static esp_err_t css_get(httpd_req_t *req)
     return httpd_resp_send(req, web_css, (ssize_t)web_css_len);
 }
 
+// The web proxy's own pages, answered by its workers.
+static esp_err_t go_h(httpd_req_t *req)
+{
+    // Only for the PDA on the current call, like the proxy on port 8080.
+    if (!from_pda(req)) {
+        return message_page(req, "403 Forbidden", "Web proxy",
+                            "The web proxy works from the PDA while it's dialled in.", NULL);
+    }
+    esp_err_t ret;
+    if (!allowed(req, &ret)) {
+        return ret;
+    }
+    return webproxy_go(req);
+}
+
 // --- Start ---
 
 void web_start(void)
@@ -1735,8 +1819,10 @@ void web_start(void)
     cfg.stack_size = 6144;
     cfg.task_priority = 3;
     cfg.core_id = 0;               // away from the irda task on core 1
-    cfg.max_open_sockets = 4;
-    cfg.max_uri_handlers = 28;
+    // Up to 4 can be held by /go jobs (GO_MAX in webproxy.c). LRU purge
+    // skips sockets under an async request, so it only closes the others.
+    cfg.max_open_sockets = 6;
+    cfg.max_uri_handlers = 30;
     cfg.lru_purge_enable = true;
     cfg.recv_wait_timeout = 10;    // PPP over IR is slow
     cfg.send_wait_timeout = 10;
@@ -1753,6 +1839,8 @@ void web_start(void)
         {"/", HTTP_GET, status_get},
         {"/tls", HTTP_POST, tls_post_h},
         {"/tls/plain", HTTP_POST, plain_post_h},
+        {"/proxy", HTTP_POST, proxy_post_h},
+        {"/proxy/set", HTTP_POST, proxy_set_h},
         {"/pair/del", HTTP_POST, pair_del_h},
         {"/pair/ren", HTTP_POST, pair_ren_h},
         {"/wifi", HTTP_GET, wifi_get_h},
@@ -1774,6 +1862,8 @@ void web_start(void)
         {"/cpy", HTTP_POST, cpy_post_h},
         {"/pass", HTTP_GET, pass_get_h},
         {"/pass", HTTP_POST, pass_post_h},
+        {"/go", HTTP_GET, go_h},
+        {"/go", HTTP_POST, go_h},
         {WEB_CSS_URL, HTTP_GET, css_get},
     };
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {

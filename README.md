@@ -12,6 +12,7 @@ A standalone, battery powered IrDA box for PDAs like the Palm.
 - Flash drives: Pollen can read a USB stick instead and beam files from it.
 - BBS: a terminal app on the PDA can dial a BBS from Pollen's phone book.
 - TLS offload: Pollen does TLS for a PDA app that's too slow to do it itself, like pMail.
+- Web proxy: Pollen fetches today's web pages, HTTPS included, and turns them into plain HTML the PDA's browser can show.
 - Web pages: settings and files from the PDA's browser or from your phone.
 
 It has a small OLED screen, a rotary encoder and a few buttons, and runs the IrDA side itself, so the PDA needs nothing extra.
@@ -90,7 +91,7 @@ Settings are in groups:
 | Group | Settings |
 |---|---|
 | Wi-Fi | Network, Web password, Forget Wi-Fi |
-| Dial-up | Phone book, TLS offload, Unsecured TLS1 |
+| Dial-up | Phone book, TLS offload, Unsecured TLS1, Web proxy, Pictures (off, grey, colour), Picture width (160, 320), Page size (16, 30, 60 KB) |
 | Paired devices | Pair a device, then the paired devices |
 | Files | Open inbox, Save beams to, USB mode, Format storage |
 | Screen | Contrast (low, medium, high), Screensaver, Saver after (30 s to 5 min), Screen off (1 to 10 min, or never), LED |
@@ -158,7 +159,7 @@ The port only gives the stick power once the USB-OTG pads on the bottom of the b
 
 ## Internet
 
-Pollen joins your Wi-Fi and the PDA dials up to it over IR, as if it were a modem. PPP runs between the PDA and Pollen, and Pollen passes the PDA's traffic out through Wi-Fi. Plain HTTP pages work. HTTPS sites mostly don't, as old browsers can't do today's TLS.
+Pollen joins your Wi-Fi and the PDA dials up to it over IR, as if it were a modem. PPP runs between the PDA and Pollen, and Pollen passes the PDA's traffic out through Wi-Fi. Plain HTTP pages work. HTTPS sites mostly don't, as old browsers can't do today's TLS, but the web proxy below can fetch them for the PDA.
 
 ### Wi-Fi
 
@@ -275,6 +276,29 @@ Once a device is paired, plain requests on port 4443 get `ERR OFF`. To allow the
 
 At most 3 sessions run at once across both ports, and once a device is paired 4443 leaves one of them for 4444. When all 3 are in use, 4444 closes new connections without a TLS handshake. The handshake on 4444 has to finish within 30 seconds.
 
+## Web pages from old browsers
+
+Pollen can fetch web pages for the PDA's browser, HTTPS included, and turn them into plain old HTML in Windows-1252 that Blazer, Xiino and the like can show. Scripts, styles and anything else the PDA can't use are left out. Long pages come in parts with Previous and Next links at the bottom.
+
+It's off by default. Turn it on in Settings > Dial-up > Web proxy, on the Status web page or with `proxy on` on the console. Then, while the PDA is dialled in, either:
+
+- set the browser's HTTP proxy to 192.168.250.1, port 8080, and browse as usual, or
+- open http://192.168.250.1/go for a box to type an address or search. Links on the pages it shows come back through `/go`.
+
+The proxy and `/go` only answer the PDA on the dial-up link, never Wi-Fi. An `http://` address is tried over HTTPS first, then plain HTTP if the site has no HTTPS.
+
+Settings, on the device under Dial-up, on the Status web page or on the console:
+
+| Setting | Values | Console |
+|---|---|---|
+| Pictures | off, grey (16 greys, the default), colour (216 web colours) | `proxy pictures off\|grey\|colour` |
+| Picture width | 160 (the default) or 320 pixels | `proxy width 160\|320` |
+| Page size | 16, 30 (the default) or 60 KB a part | `proxy page 16\|30\|60` |
+
+Pictures come as small GIFs. JPEG, PNG and GIF work; progressive JPEGs, WebP and SVG don't show. With pictures off, each one shows as its description in brackets, a link you can follow to see it. `proxy` on its own shows the fetches, bytes in and out and the last error.
+
+What you type into a page, passwords included, crosses the IR link unencrypted, as with TLS offload on port 4443.
+
 ## Web pages
 
 | Status, on a computer | Files, at Palm size |
@@ -288,7 +312,7 @@ Pollen has a few plain web pages, made to work in old Palm browsers (Blazer, Xii
 
 Wi-Fi can't use the pages until a web password is set, 4 to 64 characters. Set it on Pollen's screen in Settings > Wi-Fi > Web password, on the console with `webpass PASSWORD` or on the Password page from the PDA. `webpass off` turns it off, and `webpass` says if one is set.
 
-- Status: time, Wi-Fi, the call, the IR link, who has the drive, free space and the last thing that happened. TLS offload, Unsecured TLS1 and the paired devices are here too.
+- Status: time, Wi-Fi, the call, the IR link, who has the drive, free space and the last thing that happened. TLS offload, Unsecured TLS1, the web proxy settings with a link to `/go` and the paired devices are here too.
 - Wi-Fi: scan, pick a network or type one, and join. As on the screen, a new network is only saved once it works. Reload the page to see how it went. Forget the saved one.
 - Time: type a POSIX TZ string or pick a common one.
 - Phone: the phone book. Add, replace or delete an entry, and set strict on or off.
@@ -318,7 +342,7 @@ Work in progress. On a Palm T|X so far: beaming both ways at up to 115200, the U
 
 ## Credits
 
-The BBS phone book and the settings pages you open from the PDA are ideas from [RetroModem](https://github.com/BjornB2/retromodem).
+The BBS phone book and the settings pages you open from the PDA are ideas from [RetroModem](https://github.com/BjornB2/retromodem). The web proxy is an idea from [RetroWEB](https://github.com/BjornB2/retroweb).
 
 ## Licence
 

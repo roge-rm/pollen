@@ -186,6 +186,16 @@ bool tls_offload_set(bool on) { g_tls = on; return true; }
 static bool g_plain;
 bool tls_plain_on(void) { return g_plain; }
 bool tls_plain_set(bool on) { g_plain = on; return true; }
+esp_err_t webproxy_go(httpd_req_t *req) { (void)req; return ESP_OK; }
+static bool g_proxy = true;
+bool webproxy_on(void) { return g_proxy; }
+bool webproxy_set(bool on) { g_proxy = on; return true; }
+int webproxy_page_kb(void) { return 30; }
+bool webproxy_set_page_kb(int kb) { (void)kb; return true; }
+webproxy_pictures_mode webproxy_pictures(void) { return WEBPROXY_PICTURES_GREY; }
+bool webproxy_set_pictures(webproxy_pictures_mode m) { (void)m; return true; }
+int webproxy_picture_width(void) { return 160; }
+bool webproxy_set_picture_width(int width) { (void)width; return true; }
 static const char g_devs[][PAIR_ID_MAX + 1] = {"dana-1", "office-dana"};
 int pair_names(char names[PAIR_MAX][PAIR_ID_MAX + 1])
 {
