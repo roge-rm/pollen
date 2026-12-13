@@ -598,7 +598,7 @@ static esp_err_t status_page(httpd_req_t *req, const char *msg)
     card_end();
     card("Paired devices");
     if (ndev) {
-        pf("<table class=\"list\">");
+        pf("<table class=\"list devs\">");
         for (int i = 0; i < ndev; i++) {
             pf("<tr><td>");
             pe(names[i]);
