@@ -45,6 +45,7 @@
 #include "uistate.h"
 #include "led.h"
 #include "led_model.h"
+#include "pair.h"
 #include "tls.h"
 #include "wifi.h"
 #include "usbfiles.h"
@@ -165,6 +166,11 @@ static wifi_fail join_fail;
 static uint32_t join_at;
 static bool qr_full;            // the network QR is up full screen
 static ui_dt dt;                  // the clock being set
+static char devs[PAIR_MAX][PAIR_ID_MAX + 1];   // paired devices on screen
+static int ndev;
+static char pair_id[PAIR_ID_MAX + 1];          // a new device, its key on screen
+static char pair_lines[2][PAIR_KEY_LINE];      // ...wiped when it goes
+static char confirm_name[PAIR_ID_MAX + 1];     // the device a remove confirm is for
 
 static uint32_t now_ms(void)
 {
@@ -366,18 +372,111 @@ static void open_phonebook(void)
     scr = SCR_PHONE;
 }
 
-static void open_settings(void)
+static int set_group = SG_NONE;   // the settings group open, or SG_NONE for the list
+
+static void open_devices(const char *name);
+
+// The list of groups, with the highlight on group.
+static void open_groups(int group)
 {
     webpass_on = web_pass_is_set();
-    ui_list_init(&list, SET_COUNT, LIST_ROWS);
+    set_group = SG_NONE;
+    ui_list_init(&list, SG_COUNT, LIST_ROWS);
+    ui_list_move(&list, group);
     scr = SCR_SETTINGS;
 }
 
-// Settings with the highlight on row sel.
-static void back_to_setting(int sel)
+// Opens a group, with the highlight on row sel. Paired devices and About
+// have their own screens.
+static void open_group(int group, int sel)
 {
-    open_settings();
+    const int *items;
+    int n = ui_set_items(group, &items);
+    webpass_on = web_pass_is_set();
+    if (group == SG_PAIRED) {
+        open_devices(NULL);
+        return;
+    }
+    if (group == SG_ABOUT) {
+        set_group = SG_ABOUT;
+        ui_list_init(&list, UI_INFO_ROWS, LIST_ROWS);
+        scr = SCR_INFO;
+        return;
+    }
+    set_group = group;
+    ui_list_init(&list, n, LIST_ROWS);
     ui_list_move(&list, sel);
+    scr = SCR_SETTINGS;
+}
+
+// The settings list again, from the Settings button. In a group it goes up
+// to the list of groups.
+static void open_settings(void)
+{
+    bool in_group = scr == SCR_SETTINGS || scr == SCR_DEVICES || scr == SCR_INFO;
+    open_groups(in_group && set_group != SG_NONE ? set_group : 0);
+}
+
+// The group list with the highlight on group, from a screen the group opened.
+static void back_to_group(int group)
+{
+    open_groups(group);
+}
+
+// Back to the group that holds item, with the highlight on it.
+static void back_to_setting(int item)
+{
+    for (int g = 0; g < SG_COUNT; g++) {
+        const int *items;
+        int n = ui_set_items(g, &items);
+        for (int i = 0; i < n; i++) {
+            if (items[i] == item) {
+                open_group(g, i);
+                return;
+            }
+        }
+    }
+    open_groups(0);
+}
+
+// --- Paired devices ---
+
+// Pair a device and the device list, with the highlight on name if it's there.
+static void open_devices(const char *name)
+{
+    ndev = pair_names(devs);
+    set_group = SG_PAIRED;
+    ui_list_init(&list, ndev + 1, LIST_ROWS);      // Pair a device is row 0
+    for (int i = 0; name && i < ndev; i++) {
+        if (strcmp(devs[i], name) == 0) {
+            ui_list_move(&list, i + 1);
+        }
+    }
+    scr = SCR_DEVICES;
+}
+
+// Pairs a new device and shows its key until a press.
+static void start_pair(void)
+{
+    uint8_t key[PAIR_KEY_LEN];
+    pair_result r = pair_new(pair_id, key);
+    if (r == PAIR_FULL) {
+        message("8 devices already,", "remove one first", SCR_DEVICES);
+        return;
+    }
+    if (r != PAIR_OK) {
+        message("Couldn't save it", "", SCR_DEVICES);
+        return;
+    }
+    pairlist_key_lines(key, pair_lines[0], pair_lines[1]);
+    pairlist_wipe(key, sizeof(key));
+    scr = SCR_PAIR_KEY;
+}
+
+static void leave_pair_key(void)
+{
+    pairlist_wipe(pair_lines, sizeof(pair_lines));
+    open_devices(pair_id);
 }
 
 // --- Clock and time zone ---
@@ -1060,6 +1159,17 @@ static bool draw_view(void)
         v->contrast = contrast;
         v->led = led_get_setting();
         v->tls_on = tls_offload_on();
+        v->plain_on = tls_plain_allowed();
+        v->ndev = pair_count();
+        v->set_group = set_group;
+        break;
+    case SCR_DEVICES:
+        v->devs = devs;
+        v->ndev = ndev;
+        break;
+    case SCR_PAIR_KEY:
+        snprintf(v->pair_id, sizeof(v->pair_id), "%s", pair_id);
+        memcpy(v->pair_key, pair_lines, sizeof(v->pair_key));
         break;
     case SCR_INFO:
         fill_info(v);
@@ -1076,6 +1186,7 @@ static bool draw_view(void)
     case SCR_CONFIRM:
         v->confirm_act = confirm_act;
         v->usb_mode_next = usb_mode_next;
+        snprintf(v->confirm_name, sizeof(v->confirm_name), "%s", confirm_name);
         break;
     case SCR_WIFI:
         v->scan_wait = scan_wait;
@@ -1104,6 +1215,8 @@ static bool draw_view(void)
     v->unread = unread;
     bool moving = uidraw(v);
     display_flush();
+    // The key only stays in the view while it's drawn.
+    pairlist_wipe(v->pair_key, sizeof(v->pair_key));
     return moving;
 }
 
@@ -1127,6 +1240,16 @@ static void do_confirmed(void)
     case ACT_HANG_UP:
         control_hang_up();
         break;
+    case ACT_FORGET_DEVICE: {
+        pair_result r = pair_forget(confirm_name);
+        open_devices(NULL);
+        if (r == PAIR_OK) {
+            message("Removed", confirm_name, SCR_DEVICES);
+        } else if (r != PAIR_MISSING) {
+            message("Couldn't save it", "", SCR_DEVICES);
+        }
+        break;
+    }
     case ACT_FORGET_WIFI:
         wifi_forget();
         wifi_was_up = false;
@@ -1174,7 +1297,13 @@ static void do_confirmed(void)
 
 static void press_setting(void)
 {
-    switch (list.sel) {
+    if (set_group == SG_NONE) {
+        open_group(list.sel, 0);
+        return;
+    }
+    const int *items;
+    ui_set_items(set_group, &items);
+    switch (items[list.sel]) {
     case SET_INBOX:
         open_inbox();
         break;
@@ -1215,6 +1344,13 @@ static void press_setting(void)
             message("Couldn't save it", "", SCR_SETTINGS);
         }
         break;
+    case SET_PLAIN:
+        if (pair_count() == 0) {
+            message("On until a device", "is paired", SCR_SETTINGS);
+        } else if (!tls_plain_set(!tls_plain_on())) {
+            message("Couldn't save it", "", SCR_SETTINGS);
+        }
+        break;
     case SET_USBMODE:
         usb_mode_next = usbhost_mode() == USB_MODE_DRIVE ? USB_MODE_COMPUTER : USB_MODE_DRIVE;
         confirm(ACT_USB_MODE, SCR_SETTINGS);
@@ -1235,10 +1371,6 @@ static void press_setting(void)
         break;
     case SET_WEBPASS:
         open_web_entry();
-        break;
-    case SET_INFO:
-        ui_list_init(&list, UI_INFO_ROWS, LIST_ROWS);
-        scr = SCR_INFO;
         break;
     }
 }
@@ -1287,8 +1419,23 @@ static void on_input(const input_event *ev)
         text_input(ev, btn);
         return;
     }
+    // A new key stays up until a press or a button.
+    if (scr == SCR_PAIR_KEY) {
+        if (press || btn >= 0) {
+            leave_pair_key();
+        }
+        return;
+    }
     if (btn == BTN_HOME && scr == SCR_WIFI) {
-        open_settings();
+        back_to_setting(SET_WIFI);
+        return;
+    }
+    if (btn == BTN_HOME && scr == SCR_SETTINGS && set_group != SG_NONE) {
+        back_to_group(set_group);
+        return;
+    }
+    if (btn == BTN_HOME && scr == SCR_DEVICES) {
+        back_to_group(SG_PAIRED);
         return;
     }
     // Setting the clock: back cancels, done sets it.
@@ -1413,14 +1560,24 @@ static void on_input(const input_event *ev)
             int max = UI_INFO_ROWS - LIST_ROWS;
             list.top = t < 0 ? 0 : t > max ? max : t;
         } else if (press) {
-            open_settings();
+            back_to_group(SG_ABOUT);
         }
         break;
     case SCR_PHONE:
         if (step) {
             ui_list_move(&list, ev->value);
         } else if (press) {
-            open_settings();
+            back_to_setting(SET_PHONE);
+        }
+        break;
+    case SCR_DEVICES:
+        if (step) {
+            ui_list_move(&list, ev->value);
+        } else if (press && list.sel == 0) {
+            start_pair();
+        } else if (press) {
+            snprintf(confirm_name, sizeof(confirm_name), "%s", devs[list.sel - 1]);
+            confirm(ACT_FORGET_DEVICE, SCR_DEVICES);
         }
         break;
     case SCR_DATE:

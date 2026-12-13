@@ -935,15 +935,75 @@ static void draw_files(const ui_view *v)
     scroll_bar(list);
 }
 
+static const int items_wifi[] = {SET_WIFI, SET_WEBPASS, SET_FORGET};
+static const int items_dialup[] = {SET_PHONE, SET_TLS, SET_PLAIN};
+static const int items_files[] = {SET_INBOX, SET_SAVETO, SET_USBMODE, SET_FORMAT};
+static const int items_screen[] = {SET_CONTRAST, SET_SAVER, SET_SAVER_T, SET_TIMEOUT, SET_LED};
+static const int items_clock[] = {SET_TZ, SET_DATE};
+
+int ui_set_items(int group, const int **items)
+{
+    switch (group) {
+    case SG_WIFI:
+        *items = items_wifi;
+        return sizeof(items_wifi) / sizeof(int);
+    case SG_DIALUP:
+        *items = items_dialup;
+        return sizeof(items_dialup) / sizeof(int);
+    case SG_FILES:
+        *items = items_files;
+        return sizeof(items_files) / sizeof(int);
+    case SG_SCREEN:
+        *items = items_screen;
+        return sizeof(items_screen) / sizeof(int);
+    case SG_CLOCK:
+        *items = items_clock;
+        return sizeof(items_clock) / sizeof(int);
+    }
+    *items = NULL;
+    return 0;
+}
+
+static void group_text(const ui_view *v, int g, const char **label, char *value, size_t size)
+{
+    value[0] = 0;
+    switch (g) {
+    case SG_WIFI:
+        *label = "Wi-Fi";
+        copy_cut(value, size, v->saved_ssid[0] ? v->saved_ssid : "off");
+        break;
+    case SG_DIALUP:
+        *label = "Dial-up";
+        break;
+    case SG_PAIRED:
+        *label = "Paired devices";
+        snprintf(value, size, "%d", v->ndev);
+        break;
+    case SG_FILES:
+        *label = "Files";
+        break;
+    case SG_SCREEN:
+        *label = "Screen";
+        break;
+    case SG_CLOCK:
+        *label = "Clock";
+        ui_fmt_clock(value, size, &v->now);
+        break;
+    default:
+        *label = "About";
+        break;
+    }
+}
+
 static void setting_text(const ui_view *v, int item, const char **label, char *value, size_t size)
 {
     value[0] = 0;
     switch (item) {
     case SET_INBOX:
-        *label = "Inbox";
+        *label = "Open inbox";
         break;
     case SET_WIFI:
-        *label = "Wi-Fi";
+        *label = "Network";
         copy_cut(value, size, v->saved_ssid[0] ? v->saved_ssid : "off");
         break;
     case SET_FORGET:
@@ -967,6 +1027,10 @@ static void setting_text(const ui_view *v, int item, const char **label, char *v
     case SET_TLS:
         *label = "TLS offload";
         snprintf(value, size, "%s", v->tls_on ? "on" : "off");
+        break;
+    case SET_PLAIN:
+        *label = "Unsecured TLS1";
+        snprintf(value, size, "%s", v->plain_on ? "on" : "off");
         break;
     case SET_SAVER:
         *label = "Screensaver";
@@ -1004,20 +1068,34 @@ static void setting_text(const ui_view *v, int item, const char **label, char *v
         *label = "Format storage";
         break;
     default:
-        *label = "Info";
+        *label = "";
         break;
     }
 }
 
+// The list of groups, or the items in one.
 static void draw_settings(const ui_view *v)
 {
     const ui_list *list = &v->list;
-    frame(v, "Home", "Send", NULL, NULL, "Settings", NULL);
-    for (int i = 0; i < list->rows && list->top + i < SET_COUNT; i++) {
+    const int *items;
+    int n = v->set_group == SG_NONE ? SG_COUNT : ui_set_items(v->set_group, &items);
+    if (v->set_group == SG_NONE) {
+        frame(v, "Home", "Send", NULL, NULL, "Settings", NULL);
+    } else {
+        const char *title;
+        char dummy[8];
+        group_text(v, v->set_group, &title, dummy, sizeof(dummy));
+        frame(v, "Back", "Send", NULL, NULL, title, NULL);
+    }
+    for (int i = 0; i < list->rows && list->top + i < n; i++) {
         const char *label;
         char value[40];
         int item = list->top + i;
-        setting_text(v, item, &label, value, sizeof(value));
+        if (v->set_group == SG_NONE) {
+            group_text(v, item, &label, value, sizeof(value));
+        } else {
+            setting_text(v, items[item], &label, value, sizeof(value));
+        }
         bool sel = item == list->sel;
         list_row(v, i, sel, NULL, label, value);
         if (sel) {
@@ -1047,12 +1125,49 @@ static void draw_phonebook(const ui_view *v)
     scroll_bar(list);
 }
 
+// Pair a device on top, then the paired ones.
+static void draw_devices(const ui_view *v)
+{
+    const ui_list *list = &v->list;
+    frame(v, "Back", "Send", SETTINGS, NULL, "Paired devices", list->sel == 0 ? "press: Pair" : "press: Remove");
+    for (int i = 0; i < list->rows && list->top + i <= v->ndev; i++) {
+        int item = list->top + i;
+        bool sel = item == list->sel;
+        list_row(v, i, sel, NULL, item == 0 ? "Pair a device" : v->devs[item - 1], NULL);
+        if (sel) {
+            highlight(i);
+        }
+    }
+    scroll_bar(list);
+}
+
+// A new device's name and key, in big letters if they fit.
+static void draw_pair_key(const ui_view *v)
+{
+    char title[PAIR_ID_MAX + 10];
+    snprintf(title, sizeof(title), "Key for %s", v->pair_id);
+    dialogue_header(NULL, title, NULL);
+    bottom_bar(NULL, NULL, NULL, NULL, "press: Done");
+    const gfx_font *f = HF;
+    for (int i = 0; i < 2; i++) {
+        if (gfx_text_width(HF, v->pair_key[i]) > GFX_W - 2) {
+            f = SF;
+        }
+    }
+    int gap = 3;
+    int y = mid_y(2 * f->height + gap + 3 + 7);
+    for (int i = 0; i < 2; i++) {
+        gfx_text_centre_in(0, y + i * (f->height + gap), GFX_W, f, v->pair_key[i], GFX_ON);
+    }
+    text_centre(M, y + 2 * (f->height + gap) + 1, GFX_W - 2 * M, "Shown once", 0);
+}
+
 static void draw_info(const ui_view *v)
 {
     char s[32], a[8], b[8];
     const uistate *us = &v->us;
     const ui_list *list = &v->list;
-    frame(v, "Home", "Send", SETTINGS, NULL, "Info", "press: Back");
+    frame(v, "Home", "Send", SETTINGS, NULL, "About", "press: Back");
     for (int i = 0; i < list->rows && list->top + i < UI_INFO_ROWS; i++) {
         const char *label = "";
         const uint8_t *mac = v->mac;
@@ -1321,6 +1436,7 @@ static void draw_confirm(const ui_view *v)
         [ACT_FORMAT_SURE] = {"Really erase?", "Inbox and outbox go."},
         [ACT_DISCARD_TEXT] = {"Throw it away?", "What you typed goes."},
         [ACT_USB_MODE] = {"Restart now?", ""},
+        [ACT_FORGET_DEVICE] = {"Remove device?", ""},
     };
     // The last format confirm takes the encoder press only.
     bool press_only = v->confirm_act == ACT_FORMAT_SURE;
@@ -1329,6 +1445,8 @@ static void draw_confirm(const ui_view *v)
     const char *a = words[v->confirm_act][0], *b = words[v->confirm_act][1];
     if (v->confirm_act == ACT_USB_MODE) {
         b = v->usb_mode_next == USB_MODE_DRIVE ? "USB mode: Drive" : "USB mode: Computer";
+    } else if (v->confirm_act == ACT_FORGET_DEVICE) {
+        b = v->confirm_name;
     }
     int h = b[0] ? HF->height + 6 + 7 : HF->height - 1;
     int y = mid_y(h);
@@ -1559,6 +1677,8 @@ bool uidraw(const ui_view *v)
     case SCR_TZ: draw_tz(v); break;
     case SCR_DRIVE: draw_drive_list(v); break;
     case SCR_DRIVE_FILE: draw_drive_file(v); break;
+    case SCR_DEVICES: draw_devices(v); break;
+    case SCR_PAIR_KEY: draw_pair_key(v); break;
     }
     if (v->note_on) {
         draw_note(v);

@@ -5,11 +5,11 @@ OUT = build
 LIB = ../sir.c ../irlap.c ../irlmp.c ../ias.c ../tinytp.c ../obex.c ../obex_client.c ../beam.c ../ircomm.c ../modem.c ../dialup.c
 GFX = ../../s3/main/gfx.c ../../s3/main/gfx_font_small.c ../../s3/main/gfx_fonts.c ../../s3/main/gfx_icons.c ../../s3/main/qr.c
 HDRS = ../sir.h ../irlap.h ../irlmp.h ../ias.h ../tinytp.h ../obex.h ../obex_client.h ../beam.h ../ircomm.h ../modem.h ../dialup.h
-SRCS = test_main.c test_sir.c test_capture.c test_link.c test_lmp.c test_obex.c test_obex_client.c test_beam.c test_modem.c test_dialup.c test_fatname.c ../../s3/main/fatname.c test_owner.c ../../s3/main/owner.c test_bytering.c ../../s3/main/bytering.c test_cmdargs.c ../../s3/main/cmdargs.c test_uimodel.c ../../s3/main/uimodel.c test_phonebook.c ../../s3/main/phonebook.c test_telnet.c ../../s3/main/telnet.c test_webform.c ../../s3/main/webform.c test_gfx.c test_qr.c test_tzlist.c ../../s3/main/tzlist.c test_led.c ../../s3/main/led_model.c test_saver.c ../../s3/main/saver.c test_usbfiles.c ../../s3/main/usbfiles.c test_tlsreq.c ../../s3/main/tlsreq.c $(GFX) $(LIB)
+SRCS = test_main.c test_sir.c test_capture.c test_link.c test_lmp.c test_obex.c test_obex_client.c test_beam.c test_modem.c test_dialup.c test_fatname.c ../../s3/main/fatname.c test_owner.c ../../s3/main/owner.c test_bytering.c ../../s3/main/bytering.c test_cmdargs.c ../../s3/main/cmdargs.c test_uimodel.c ../../s3/main/uimodel.c test_phonebook.c ../../s3/main/phonebook.c test_telnet.c ../../s3/main/telnet.c test_webform.c ../../s3/main/webform.c test_gfx.c test_qr.c test_tzlist.c ../../s3/main/tzlist.c test_led.c ../../s3/main/led_model.c test_saver.c ../../s3/main/saver.c test_usbfiles.c ../../s3/main/usbfiles.c test_tlsreq.c ../../s3/main/tlsreq.c test_pairlist.c ../../s3/main/pairlist.c $(GFX) $(LIB)
 
 all: run
 
-$(OUT)/irda_tests: $(SRCS) $(HDRS) ../../s3/main/fatname.h ../../s3/main/owner.h ../../s3/main/bytering.h ../../s3/main/cmdargs.h ../../s3/main/uimodel.h ../../s3/main/wifi.h ../../s3/main/phonebook.h ../../s3/main/telnet.h ../../s3/main/webform.h ../../s3/main/gfx.h ../../s3/main/gfx_icons.h ../../s3/main/qr.h ../../s3/main/tzlist.h ../../s3/main/led_model.h ../../s3/main/saver.h ../../s3/main/usbfiles.h ../../s3/main/tlsreq.h check.h
+$(OUT)/irda_tests: $(SRCS) $(HDRS) ../../s3/main/fatname.h ../../s3/main/owner.h ../../s3/main/bytering.h ../../s3/main/cmdargs.h ../../s3/main/uimodel.h ../../s3/main/wifi.h ../../s3/main/phonebook.h ../../s3/main/telnet.h ../../s3/main/webform.h ../../s3/main/gfx.h ../../s3/main/gfx_icons.h ../../s3/main/qr.h ../../s3/main/tzlist.h ../../s3/main/led_model.h ../../s3/main/saver.h ../../s3/main/usbfiles.h ../../s3/main/tlsreq.h ../../s3/main/pairlist.h check.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -o $@ $(SRCS)
 
@@ -20,7 +20,27 @@ c99: $(LIB) $(HDRS)
 run: c99 $(OUT)/irda_tests
 	./$(OUT)/irda_tests
 
+# The secure IR link's TLS 1.3 server (tlspsk.c) against an mbedTLS client,
+# both built from ESP-IDF's mbedTLS. Run with: make -C firmware/irda/test tls
+IDF_PATH ?= /mnt/scratch/pollen/esp-idf
+MBEDTLS = $(IDF_PATH)/components/mbedtls/mbedtls
+MBEDTLS_SRCS = $(wildcard $(MBEDTLS)/library/*.c)
+MBEDTLS_OBJS = $(patsubst $(MBEDTLS)/library/%.c,$(OUT)/mbedtls/%.o,$(MBEDTLS_SRCS))
+TLS_CFLAGS = -std=gnu99 -O1 -g -I. -I../../s3/main -I$(MBEDTLS)/include -I$(MBEDTLS)/library \
+             -DMBEDTLS_USER_CONFIG_FILE='"tls13_config.h"'
+
+$(OUT)/mbedtls/%.o: $(MBEDTLS)/library/%.c tls13_config.h ../../s3/main/mbedtls_user.h
+	@mkdir -p $(OUT)/mbedtls
+	@$(CC) $(TLS_CFLAGS) -w -c -o $@ $<
+
+$(OUT)/tls_tests: test_tlspsk.c ../../s3/main/tlspsk.c ../../s3/main/tlspsk.h ../../s3/main/pairlist.c $(MBEDTLS_OBJS)
+	$(CC) $(TLS_CFLAGS) -Wall -Wextra -Werror -o $@ test_tlspsk.c ../../s3/main/tlspsk.c ../../s3/main/pairlist.c \
+	    $(MBEDTLS_OBJS)
+
+tls: $(OUT)/tls_tests
+	./$(OUT)/tls_tests
+
 clean:
 	rm -rf $(OUT)
 
-.PHONY: all run clean c99
+.PHONY: all run clean c99 tls

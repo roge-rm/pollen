@@ -6,9 +6,10 @@ OUT ?= /srv/downloads/temp/debug/pollen/ui-preview
 BUILD = build
 MAIN = ../main
 SRCS = preview.c $(MAIN)/gfx.c $(MAIN)/gfx_font_small.c $(MAIN)/gfx_fonts.c $(MAIN)/gfx_icons.c \
-       $(MAIN)/qr.c $(MAIN)/uidraw.c $(MAIN)/uimodel.c $(MAIN)/tzlist.c $(MAIN)/led_model.c $(MAIN)/saver.c $(MAIN)/usbfiles.c
+       $(MAIN)/qr.c $(MAIN)/uidraw.c $(MAIN)/uimodel.c $(MAIN)/tzlist.c $(MAIN)/led_model.c $(MAIN)/saver.c $(MAIN)/usbfiles.c \
+       $(MAIN)/pairlist.c
 HDRS = $(MAIN)/gfx.h $(MAIN)/gfx_icons.h $(MAIN)/qr.h $(MAIN)/uidraw.h $(MAIN)/uimodel.h \
-       $(MAIN)/uistate.h $(MAIN)/wifi.h $(MAIN)/phonebook.h $(MAIN)/tzlist.h $(MAIN)/saver.h $(MAIN)/usbfiles.h $(MAIN)/usbhost.h
+       $(MAIN)/uistate.h $(MAIN)/wifi.h $(MAIN)/phonebook.h $(MAIN)/tzlist.h $(MAIN)/saver.h $(MAIN)/usbfiles.h $(MAIN)/usbhost.h $(MAIN)/pairlist.h
 
 all: run
 
@@ -30,7 +31,7 @@ clean:
 # build/web/html and screenshots them with headless Chromium.
 WEB_OUT ?= /srv/downloads/temp/debug/pollen/web-preview
 WEB_SRCS = web/webpreview.c $(MAIN)/webcss.c $(MAIN)/webform.c $(MAIN)/fatname.c $(MAIN)/uimodel.c $(MAIN)/tzlist.c \
-           $(MAIN)/usbfiles.c $(MAIN)/phonebook.c
+           $(MAIN)/usbfiles.c $(MAIN)/phonebook.c $(MAIN)/pairlist.c
 WEB_CFLAGS = -std=gnu99 -O1 -g -Wall -Wextra -Werror -Iweb/stub -I../main -I../../irda
 
 $(BUILD)/webpreview: $(WEB_SRCS) $(MAIN)/web.c $(wildcard $(MAIN)/*.h) $(wildcard web/stub/*.h web/stub/*/*.h)

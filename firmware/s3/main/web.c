@@ -31,6 +31,7 @@
 #include "phonefile.h"
 #include "pppserver.h"
 #include "bbs.h"
+#include "pair.h"
 #include "tls.h"
 #include "uistate.h"
 #include "uimodel.h"
@@ -337,7 +338,7 @@ static bool allowed(httpd_req_t *req, esp_err_t *ret)
         page_start("Set a password", NULL, NAV_NONE);
         card(NULL);
         pf("<p>The web pages need a password before they can be used over Wi-Fi. Set one:</p><ul>"
-           "<li>on Pollen's screen, Settings &gt; Web password</li>"
+           "<li>on Pollen's screen, Settings &gt; Wi-Fi &gt; Web password</li>"
            "<li>from the serial console: webpass PASSWORD</li>"
            "<li>from the PDA's browser while dialled in: http://192.168.250.1/pass</li></ul>"
            "<p>Then log in as %s.</p></div>", WEB_USER);
@@ -426,7 +427,7 @@ static bool take_drive(httpd_req_t *req, esp_err_t *ret)
     if (!storage_available()) {
         drop_drive();
         *ret = message_page(req, "503 Service Unavailable", "No storage",
-                            "The storage isn't formatted. Format it from Pollen's screen (Settings).", "/");
+                            "The storage isn't formatted. Format it from Pollen's screen (Settings > Files).", "/");
         return false;
     }
     return true;
@@ -579,11 +580,44 @@ static esp_err_t status_page(httpd_req_t *req, const char *msg)
     pe(us.last[0] ? us.last : "nothing yet");
     pf("</td></tr></table></div>");
     bool tls_on = tls_offload_on();
-    card("TLS offload");
-    pf("<p>Pollen does TLS for pMail: %s.</p><form method=\"post\" action=\"/tls\">", tls_on ? "on" : "off");
+    card("Dial-up");
+    pf("<p>TLS offload, for pMail: %s.</p><form method=\"post\" action=\"/tls\">", tls_on ? "on" : "off");
     token_field();
     pf("<input type=\"hidden\" name=\"v\" value=\"%s\"><input type=\"submit\" value=\"%s\"></form>",
        tls_on ? "off" : "on", tls_on ? "Turn off" : "Turn on");
+    char names[PAIR_MAX][PAIR_ID_MAX + 1];
+    int ndev = pair_names(names);
+    bool plain = tls_plain_on();
+    pf("<p>Unsecured TLS1 on port %d: %s.</p>", TLS_PORT, ndev && !plain ? "off" : "on");
+    if (ndev) {
+        pf("<form method=\"post\" action=\"/tls/plain\">");
+        token_field();
+        pf("<input type=\"hidden\" name=\"v\" value=\"%s\"><input type=\"submit\" value=\"%s\"></form>",
+           plain ? "off" : "on", plain ? "Turn off" : "Turn on");
+    }
+    card_end();
+    card("Paired devices");
+    if (ndev) {
+        pf("<table class=\"list\">");
+        for (int i = 0; i < ndev; i++) {
+            pf("<tr><td>");
+            pe(names[i]);
+            pf("</td><td><form method=\"post\" action=\"/pair/ren\">");
+            token_field();
+            pf("<input type=\"hidden\" name=\"n\" value=\"");
+            pe(names[i]);
+            pf("\"><input type=\"text\" name=\"to\" size=\"10\" maxlength=\"%d\">"
+               "<input type=\"submit\" value=\"Rename\"></form></td><td>"
+               "<form method=\"post\" action=\"/pair/del\">", PAIR_ID_MAX);
+            token_field();
+            pf("<input type=\"hidden\" name=\"n\" value=\"");
+            pe(names[i]);
+            pf("\"><input type=\"submit\" value=\"Remove\"></form></td></tr>");
+        }
+        pf("</table>");
+    } else {
+        pf("<p>None. Pair one in Settings &gt; Paired devices on Pollen.</p>");
+    }
     card_end();
     pf("<p class=\"mu\">From Wi-Fi: http://pollen.local<br>From the PDA: http://192.168.250.1</p>");
     return page_send(req, NULL);
@@ -613,6 +647,63 @@ static esp_err_t tls_post_h(httpd_req_t *req)
         return status_page(req, "Couldn't save it.");
     }
     return status_page(req, on ? "TLS offload is on." : "TLS offload is off.");
+}
+
+static esp_err_t plain_post_h(httpd_req_t *req)
+{
+    esp_err_t ret = ESP_OK;
+    if (!changing_form(req, &ret)) {
+        return ret;
+    }
+    char v[4];
+    if (!web_form_get(mem->body, "v", v, sizeof(v)) || (strcmp(v, "on") && strcmp(v, "off"))) {
+        return status_page(req, NULL);
+    }
+    bool on = strcmp(v, "on") == 0;
+    if (!tls_plain_set(on)) {
+        return status_page(req, "Couldn't save it.");
+    }
+    return status_page(req, on ? "Unsecured TLS1 is on." : "Unsecured TLS1 is off.");
+}
+
+// The answer to a change to paired devices.
+static esp_err_t pair_done(httpd_req_t *req, pair_result r, const char *done)
+{
+    if (r == PAIR_OK) {
+        return status_page(req, done);
+    }
+    char m[64];
+    snprintf(m, sizeof(m), "Not done: %s.", pairlist_result_text(r));
+    return status_page(req, m);
+}
+
+static esp_err_t pair_del_h(httpd_req_t *req)
+{
+    esp_err_t ret = ESP_OK;
+    if (!changing_form(req, &ret)) {
+        return ret;
+    }
+    char n[PAIR_ID_MAX + 1];
+    if (!web_form_get(mem->body, "n", n, sizeof(n))) {
+        return pair_done(req, PAIR_MISSING, NULL);
+    }
+    return pair_done(req, pair_forget(n), "Removed.");
+}
+
+static esp_err_t pair_ren_h(httpd_req_t *req)
+{
+    esp_err_t ret = ESP_OK;
+    if (!changing_form(req, &ret)) {
+        return ret;
+    }
+    char n[PAIR_ID_MAX + 1], to[PAIR_ID_MAX + 2];
+    if (!web_form_get(mem->body, "n", n, sizeof(n))) {
+        return pair_done(req, PAIR_MISSING, NULL);
+    }
+    if (!web_form_get(mem->body, "to", to, sizeof(to))) {
+        return pair_done(req, PAIR_BADNAME, NULL);
+    }
+    return pair_done(req, pair_rename(n, to), "Renamed.");
 }
 
 // --- Wi-Fi ---
@@ -1645,7 +1736,7 @@ void web_start(void)
     cfg.task_priority = 3;
     cfg.core_id = 0;               // away from the irda task on core 1
     cfg.max_open_sockets = 4;
-    cfg.max_uri_handlers = 24;
+    cfg.max_uri_handlers = 28;
     cfg.lru_purge_enable = true;
     cfg.recv_wait_timeout = 10;    // PPP over IR is slow
     cfg.send_wait_timeout = 10;
@@ -1661,6 +1752,9 @@ void web_start(void)
     } routes[] = {
         {"/", HTTP_GET, status_get},
         {"/tls", HTTP_POST, tls_post_h},
+        {"/tls/plain", HTTP_POST, plain_post_h},
+        {"/pair/del", HTTP_POST, pair_del_h},
+        {"/pair/ren", HTTP_POST, pair_ren_h},
         {"/wifi", HTTP_GET, wifi_get_h},
         {"/wifi/scan", HTTP_POST, wifi_scan_h},
         {"/wifi/join", HTTP_POST, wifi_join_h},

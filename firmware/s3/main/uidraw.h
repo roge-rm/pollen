@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <time.h>
 #include "gfx.h"
+#include "pairlist.h"
 #include "phonebook.h"
 #include "saver.h"
 #include "uimodel.h"
@@ -39,6 +40,8 @@ typedef enum {
     SCR_TZ,                      // the time zone list
     SCR_DRIVE,                   // a folder on the flash drive
     SCR_DRIVE_FILE,              // what to do with a file on it
+    SCR_DEVICES,                 // devices paired for the secure IR link
+    SCR_PAIR_KEY,                // a new device's key, shown once
 } screen_id;
 
 // Home pages, turned through with the encoder.
@@ -57,6 +60,7 @@ typedef enum {
     ACT_FORMAT_SURE,
     ACT_DISCARD_TEXT,
     ACT_USB_MODE,                // change the USB mode and restart
+    ACT_FORGET_DEVICE,           // remove a paired device
 } action;
 
 typedef enum {
@@ -65,11 +69,23 @@ typedef enum {
     JOIN_FAILED,
 } join_state;
 
-// Settings rows, in order.
+// Settings items. Each belongs to one group, listed by ui_set_items.
 enum {
-    SET_INBOX, SET_WIFI, SET_FORGET, SET_TZ, SET_DATE, SET_WEBPASS, SET_PHONE, SET_TLS, SET_SAVER, SET_SAVER_T, SET_TIMEOUT, SET_CONTRAST, SET_LED, SET_USBMODE, SET_SAVETO, SET_FORMAT, SET_INFO,
+    SET_INBOX, SET_WIFI, SET_FORGET, SET_TZ, SET_DATE, SET_WEBPASS, SET_PHONE, SET_TLS, SET_PLAIN, SET_SAVER, SET_SAVER_T, SET_TIMEOUT, SET_CONTRAST, SET_LED, SET_USBMODE, SET_SAVETO, SET_FORMAT,
     SET_COUNT,
 };
+
+// Settings groups, in order. SG_NONE is the list of groups itself.
+enum {
+    SG_NONE = -1,
+    SG_WIFI, SG_DIALUP, SG_PAIRED, SG_FILES, SG_SCREEN, SG_CLOCK, SG_ABOUT,
+    SG_COUNT,
+};
+
+// The items in a group, in order. Paired devices and About have none, they
+// open their own screens.
+int ui_set_items(int group, const int **items);
+
 
 #define UI_FILE_NAME_MAX 128
 typedef struct {
@@ -154,6 +170,14 @@ typedef struct {
     uint8_t contrast;
     uint8_t led;
     bool tls_on;                        // TLS offload for pMail
+    bool plain_on;                      // plain TLS1 on 4443 takes requests
+    int ndev;                           // paired devices
+    int set_group;                      // the settings group open, or SG_NONE
+
+    // Paired devices, and a new one's name and key.
+    char (*devs)[PAIR_ID_MAX + 1];
+    char pair_id[PAIR_ID_MAX + 1];
+    char pair_key[2][PAIR_KEY_LINE];
 
     // Info.
     char version[32];
@@ -183,6 +207,7 @@ typedef struct {
 
     // Confirm.
     action confirm_act;
+    char confirm_name[PAIR_ID_MAX + 1]; // the device to remove
 } ui_view;
 
 // Clears gfx_fb and draws the screen, or the screensaver. True if

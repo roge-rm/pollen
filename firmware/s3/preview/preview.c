@@ -375,11 +375,8 @@ static void sc_note_fail(ui_view *v)
     snprintf(v->note, sizeof(v->note), "Beam failed: no PDA found");
 }
 
-static void sc_settings(ui_view *v)
+static void settings_data(ui_view *v)
 {
-    base(v, SCR_SETTINGS);
-    ui_list_init(&v->list, SET_COUNT, UI_LIST_ROWS);
-    ui_list_move(&v->list, 1);
     snprintf(v->saved_ssid, sizeof(v->saved_ssid), "Maple Street");
     snprintf(v->tz, sizeof(v->tz), "MST7");
     v->webpass_on = true;
@@ -387,38 +384,121 @@ static void sc_settings(ui_view *v)
     v->saver_secs = UI_SAVER_AFTER_DEFAULT;
     v->contrast = 2;
     v->led = 1;
+    v->ndev = 2;
 }
 
-// The LED row.
-static void sc_settings_led(ui_view *v)
+// The list of groups.
+static void sc_settings(ui_view *v)
 {
-    sc_settings(v);
-    ui_list_move(&v->list, SET_LED - 1);
+    base(v, SCR_SETTINGS);
+    settings_data(v);
+    v->set_group = SG_NONE;
+    ui_list_init(&v->list, SG_COUNT, UI_LIST_ROWS);
+    ui_list_move(&v->list, 1);
 }
 
-// The TLS offload row, turned on.
-static void sc_settings_tls(ui_view *v)
+// A group's rows, with row sel highlighted.
+static void group(ui_view *v, int g, int sel)
 {
-    sc_settings(v);
+    const int *items;
+    base(v, SCR_SETTINGS);
+    settings_data(v);
+    v->set_group = g;
+    ui_list_init(&v->list, ui_set_items(g, &items), UI_LIST_ROWS);
+    ui_list_move(&v->list, sel);
+}
+
+static void sc_settings_wifi(ui_view *v)
+{
+    group(v, SG_WIFI, 0);
+}
+
+static void sc_settings_dialup(ui_view *v)
+{
+    group(v, SG_DIALUP, 1);
     v->tls_on = true;
-    ui_list_move(&v->list, SET_TLS - 1);
+}
+
+static void sc_settings_files(ui_view *v)
+{
+    group(v, SG_FILES, 0);
+}
+
+static void sc_settings_screen(ui_view *v)
+{
+    group(v, SG_SCREEN, 4);
+}
+
+static void sc_settings_clock(ui_view *v)
+{
+    group(v, SG_CLOCK, 0);
+}
+
+static char devs[3][PAIR_ID_MAX + 1] = {"dana-1", "dana-2", "office-dana"};
+
+// Pair a device on top, then three devices.
+static void sc_devices_top(ui_view *v)
+{
+    base(v, SCR_DEVICES);
+    v->devs = devs;
+    v->ndev = 3;
+    ui_list_init(&v->list, 4, UI_LIST_ROWS);
+}
+
+static void sc_devices(ui_view *v)
+{
+    sc_devices_top(v);
+    ui_list_move(&v->list, 2);
+}
+
+static void sc_devices_none(ui_view *v)
+{
+    base(v, SCR_DEVICES);
+    v->devs = devs;
+    v->ndev = 0;
+    ui_list_init(&v->list, 1, UI_LIST_ROWS);
+}
+
+// A made-up key, the widest letters.
+static void sc_pair_key(ui_view *v)
+{
+    base(v, SCR_PAIR_KEY);
+    uint8_t key[PAIR_KEY_LEN];
+    for (int i = 0; i < PAIR_KEY_LEN; i++) {
+        key[i] = (uint8_t)(0x5a ^ (i * 37));
+    }
+    snprintf(v->pair_id, sizeof(v->pair_id), "dana-3");
+    pairlist_key_lines(key, v->pair_key[0], v->pair_key[1]);
+}
+
+static void sc_pair_key_wide(ui_view *v)
+{
+    base(v, SCR_PAIR_KEY);
+    snprintf(v->pair_id, sizeof(v->pair_id), "office-dana-1234");
+    snprintf(v->pair_key[0], sizeof(v->pair_key[0]), "WWWW MMMM WWWW MMMM");
+    snprintf(v->pair_key[1], sizeof(v->pair_key[1]), "WWWW MMMM WQ");
+}
+
+static void sc_confirm_device(ui_view *v)
+{
+    base(v, SCR_CONFIRM);
+    v->confirm_act = ACT_FORGET_DEVICE;
+    snprintf(v->confirm_name, sizeof(v->confirm_name), "office-dana");
 }
 
 // The screensaver rows.
 static void sc_settings_saver(ui_view *v)
 {
-    sc_settings(v);
+    group(v, SG_SCREEN, 1);
     v->saver_style = SAVER_POLLEN;
     v->saver_secs = 60;
-    ui_list_move(&v->list, SET_SAVER - 1);
 }
 
 static void sc_settings_saver_t(ui_view *v)
 {
-    sc_settings(v);
+    group(v, SG_SCREEN, 2);
     v->saver_style = SAVER_WAVES;
     v->saver_secs = 30;
-    ui_list_move(&v->list, SET_SAVER_T - 1);
 }
 
 // Screensaver frames: style, seed and time since it started.
@@ -488,10 +568,9 @@ static void sc_saver_waves_3(ui_view *v)
 // The clock never set, so the time zone and date rows show it.
 static void sc_settings_time(ui_view *v)
 {
-    sc_settings(v);
+    group(v, SG_CLOCK, 0);
     v->now.tm_year = 70;
     snprintf(v->tz, sizeof(v->tz), "EST5");
-    ui_list_move(&v->list, 3);
 }
 
 static void sc_date(ui_view *v)
@@ -739,12 +818,11 @@ static void sc_drive_inbox(ui_view *v)
 
 static void sc_drive_settings(ui_view *v)
 {
-    sc_settings(v);
+    group(v, SG_FILES, 2);
     v->usb_host = v->usb_host_has = false;
     v->usb_mode = USB_MODE_DRIVE;
     v->stick = USBHOST_MOUNTED;
     v->save_to = SAVE_TO_DRIVE;
-    ui_list_move(&v->list, SET_USBMODE - 1);
 }
 
 static void sc_confirm_usb(ui_view *v)
@@ -845,9 +923,18 @@ static const scenario scenarios[] = {
     { "note-failed", sc_note_fail, NULL },
     { "inbox", sc_inbox, NULL },
     { "settings", sc_settings, NULL },
+    { "settings-wifi", sc_settings_wifi, NULL },
+    { "settings-dialup", sc_settings_dialup, NULL },
+    { "settings-files", sc_settings_files, NULL },
+    { "settings-screen", sc_settings_screen, NULL },
+    { "settings-clock", sc_settings_clock, NULL },
     { "settings-time", sc_settings_time, NULL },
-    { "settings-led", sc_settings_led, NULL },
-    { "settings-tls", sc_settings_tls, NULL },
+    { "devices-top", sc_devices_top, NULL },
+    { "devices", sc_devices, NULL },
+    { "devices-none", sc_devices_none, NULL },
+    { "pair-key", sc_pair_key, NULL },
+    { "pair-key-wide", sc_pair_key_wide, NULL },
+    { "confirm-device", sc_confirm_device, NULL },
     { "settings-saver", sc_settings_saver, NULL },
     { "settings-saver-after", sc_settings_saver_t, NULL },
     { "saver-pollen-1", sc_saver_pollen_1, NULL },

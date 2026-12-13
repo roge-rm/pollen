@@ -4,9 +4,13 @@
 // TLS to host:port and passes bytes both ways. tlsreq.h has the protocol
 // rules. Off by default; the setting is in NVS `pollen`/`tls`.
 //
-// Threading: a listener task and one worker per session (up to 3), all
-// with stacks in PSRAM, so none of them may write flash. The setting is
-// saved from the caller's task.
+// Port 4444 is the secure IR link: the same protocol inside a TLS 1.3 PSK
+// session with a paired device (tlspsk.h, pair.h). Once a device is
+// paired, plain 4443 answers ERR OFF unless the `tlsplain` setting is on.
+//
+// Threading: two listener tasks and one worker per session (up to 3 across
+// both ports), all with stacks in PSRAM, so none of them may write flash.
+// Settings are saved from the caller's task.
 #ifndef TLS_H
 #define TLS_H
 
@@ -14,6 +18,7 @@
 #include <stdint.h>
 
 #define TLS_PORT 4443
+#define TLS_PSK_PORT 4444
 
 // From app_main, after pppserver_init.
 bool tls_offload_init(void);
@@ -31,5 +36,11 @@ typedef struct {
 } tls_state;
 
 void tls_offload_status(tls_state *st);
+
+// Plain TLS1 on 4443 with devices paired. Saved like tls_offload_set.
+bool tls_plain_on(void);
+bool tls_plain_set(bool on);
+// Whether 4443 takes requests now: no devices paired, or the setting on.
+bool tls_plain_allowed(void);
 
 #endif

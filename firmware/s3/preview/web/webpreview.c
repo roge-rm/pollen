@@ -63,6 +63,7 @@ static usb_mode g_usb_mode = USB_MODE_DRIVE;
 static bool g_strict;
 
 uint32_t esp_random(void) { return 0x1234abcd; }
+int64_t esp_timer_get_time(void) { return 0; }
 
 esp_err_t esp_vfs_fat_info(const char *base, uint64_t *total, uint64_t *free_bytes)
 {
@@ -182,6 +183,18 @@ void pppserver_status(pppserver_state *st)
 static bool g_tls;
 bool tls_offload_on(void) { return g_tls; }
 bool tls_offload_set(bool on) { g_tls = on; return true; }
+static bool g_plain;
+bool tls_plain_on(void) { return g_plain; }
+bool tls_plain_set(bool on) { g_plain = on; return true; }
+static const char g_devs[][PAIR_ID_MAX + 1] = {"dana-1", "office-dana"};
+int pair_names(char names[PAIR_MAX][PAIR_ID_MAX + 1])
+{
+    int n = (int)(sizeof(g_devs) / sizeof(g_devs[0]));
+    memcpy(names, g_devs, sizeof(g_devs));
+    return n;
+}
+pair_result pair_forget(const char *id) { (void)id; return PAIR_OK; }
+pair_result pair_rename(const char *from, const char *to) { (void)from; return pairlist_name_ok(to) ? PAIR_OK : PAIR_BADNAME; }
 void bbs_status(bbs_state *st)
 {
     memset(st, 0, sizeof(*st));

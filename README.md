@@ -64,7 +64,7 @@ To see every screen on a computer, `make -C firmware/s3/preview` draws them to P
 
 ## Status light
 
-The RGB LED on GPIO 48 is a calm status light, dim on purpose. Settings > LED is Off, Dim (the default) or Normal.
+The RGB LED on GPIO 48 is a calm status light, dim on purpose. Settings > Screen > LED is Off, Dim (the default) or Normal.
 
 - Slow blue pulse: a beam is running, either way. When it ends, one green flash if it worked or one red flash if it failed.
 - Steady amber: a call is up (PPP or BBS), with a brief brighter flicker when data moves.
@@ -83,11 +83,11 @@ If the drive isn't formatted, the computer can format it, or type `format yes` o
 
 ## Flash drives
 
-The same USB port can read a USB stick instead. Settings > USB mode is Computer (the USB drive above, the default) or Drive, and it changes on a restart, which Pollen offers to do. On the console it's `usbmode computer` or `usbmode drive`, then restart. In Drive mode the computer can't see Pollen's storage.
+The same USB port can read a USB stick instead. Settings > Files > USB mode is Computer (the USB drive above, the default) or Drive, and it changes on a restart, which Pollen offers to do. On the console it's `usbmode computer` or `usbmode drive`, then restart. In Drive mode the computer can't see Pollen's storage.
 
 - Sticks formatted FAT32 or exFAT (FAT16 works too). Plug it in or pull it out at any time; a beam from it that's cut off just fails.
 - Press the encoder on the Storage page to look through the stick. Pick a file to beam it to a PDA or copy it to the outbox. Pressing the encoder on a file in the inbox copies it to `Pollen/inbox` on the stick.
-- Settings > Save beams to: Pollen or Drive. With Drive, files a PDA beams land in `Pollen/inbox` on the stick, or in Pollen's own inbox when no stick is in.
+- Settings > Files > Save beams to: Pollen or Drive. With Drive, files a PDA beams land in `Pollen/inbox` on the stick, or in Pollen's own inbox when no stick is in.
 - `send /usb/some/file.prc` on the console beams a file from the stick.
 
 The port only gives the stick power once the USB-OTG pads on the bottom of the board are bridged with solder. Leave the IN-OUT pads on the top open. Without the bridge Pollen just shows no flash drive. You also need a USB OTG adapter for the stick.
@@ -96,7 +96,7 @@ The port only gives the stick power once the USB-OTG pads on the bottom of the b
 
 Pollen joins your Wi-Fi and the PDA dials up to it over IR, as if it were a modem. PPP runs between the PDA and Pollen, and Pollen passes the PDA's traffic out through Wi-Fi. Plain HTTP pages work; HTTPS sites mostly don't, as old browsers can't do today's TLS.
 
-To set the Wi-Fi network on Pollen, go to Settings > Wi-Fi. It scans and lists the networks, strongest first, with `*` for one that needs a password, `>` for the saved one and the signal as bars. Pick one and type its password, or pick Other... for a hidden network and type its name (leave the password empty if it's open). Pollen shows "Connecting to" the network, then its address, or why it couldn't join: wrong password, network not found, or no answer in 20 seconds. A new network is only saved once it works; if it doesn't, Pollen goes back to the one it had. Press to try again.
+To set the Wi-Fi network on Pollen, go to Settings > Wi-Fi > Network. It scans and lists the networks, strongest first, with `*` for one that needs a password, `>` for the saved one and the signal as bars. Pick one and type its password, or pick Other... for a hidden network and type its name (leave the password empty if it's open). Pollen shows "Connecting to" the network, then its address, or why it couldn't join: wrong password, network not found, or no answer in 20 seconds. A new network is only saved once it works; if it doesn't, Pollen goes back to the one it had. Press to try again.
 
 Or set it on the console (the CH343 port, 115200 baud, lines end in Enter):
 
@@ -108,9 +108,9 @@ wifi CafeWiFi ""
 
 Put quotes around a name or password with spaces, and use `""` for an open network. Pollen saves it and joins it again after a restart. `wifi` on its own shows the state, address and signal; `wifi off` forgets the network. The password is never shown on the console.
 
-Pollen sets its clock from the internet once it's on Wi-Fi, so beamed files get the right date. Pick your time zone in Settings > Time zone; the list has the Canadian and US zones, UTC, the UK, Central and Eastern Europe, India, China, Japan, Sydney and New Zealand, with a tick on the one in use. The default is UTC. For anywhere else, use `tz` on the console with a POSIX TZ string, e.g. `tz EST5EDT,M3.2.0,M11.1.0` for Toronto, and the list shows it as Custom.
+Pollen sets its clock from the internet once it's on Wi-Fi, so beamed files get the right date. Pick your time zone in Settings > Clock > Time zone; the list has the Canadian and US zones, UTC, the UK, Central and Eastern Europe, India, China, Japan, Sydney and New Zealand, with a tick on the one in use. The default is UTC. For anywhere else, use `tz` on the console with a POSIX TZ string, e.g. `tz EST5EDT,M3.2.0,M11.1.0` for Toronto, and the list shows it as Custom.
 
-Without Wi-Fi, set the clock in Settings > Date & time. Turn the encoder to change the highlighted field, press for the next one and press Done to set it, in your time zone. Back leaves it as it was. The internet time replaces it once Wi-Fi connects.
+Without Wi-Fi, set the clock in Settings > Clock > Date & time. Turn the encoder to change the highlighted field, press for the next one and press Done to set it, in your time zone. Back leaves it as it was. The internet time replaces it once Wi-Fi connects.
 
 On the Palm:
 
@@ -137,11 +137,11 @@ To call a host that isn't in the phone book, dial it: `ATDT bbs.example.com:23` 
 
 Pollen keeps a copy of the phone book and reads the file again each time it takes the drive back from the computer, so a change made on the computer counts from the next beam, `ls` or listing, and dialling never takes the drive.
 
-If there's no `phonebook.txt`, Pollen writes one with examples after a format or when you first use `phone` on the console. On the console, `phone` lists the entries, `phone add 5551000 bbs.example.com:23 Example BBS` adds or replaces one, `phone del 5551000` takes it out and `phone strict on` or `off` sets strict. Settings > Phone book shows the list on Pollen's screen. While you're on a BBS the status screen shows its name.
+If there's no `phonebook.txt`, Pollen writes one with examples after a format or when you first use `phone` on the console. On the console, `phone` lists the entries, `phone add 5551000 bbs.example.com:23 Example BBS` adds or replaces one, `phone del 5551000` takes it out and `phone strict on` or `off` sets strict. Settings > Dial-up > Phone book shows the list on Pollen's screen. While you're on a BBS the status screen shows its name.
 
 ## TLS offload
 
-Pollen can do TLS for a PDA app that's too slow to do it itself, like pMail on the AlphaSmart Dana reading Gmail. It's off by default: turn it on in Settings > TLS offload, on the Status web page or with `tls on` on the console. The link between the PDA and Pollen is IR and isn't encrypted, so passwords the app sends pass through Pollen in the clear.
+Pollen can do TLS for a PDA app that's too slow to do it itself, like pMail on the AlphaSmart Dana reading Gmail. It's off by default: turn it on in Settings > Dial-up > TLS offload, on the Status web page or with `tls on` on the console. On port 4443 the link between the PDA and Pollen isn't encrypted, so passwords the app sends cross the IR link in the clear. Port 4444 is the secure version, below.
 
 While the PDA is dialled in, the app opens a plain TCP connection to 192.168.250.1 port 4443 and sends one line, within 10 seconds and at most 300 bytes:
 
@@ -151,7 +151,19 @@ TLS1 imap.gmail.com 993
 
 `TLS1` is case-sensitive. Pollen connects to that host and port with TLS, checks the certificate against its built-in list and its clock, and answers `OK` or `ERR <code> <text>` and closes. After `OK` the bytes go straight through both ways. A clean close on one side closes the other with a FIN, and an error with a reset.
 
-Error codes: OFF (turned off), BUSY (3 sessions already open), BADREQ, DNS, CONNECT, TIMEOUT, CLOCK (clock not set), CERT (certificate check failed), TLS (other handshake failure), NOWIFI. Pollen only listens on the dial-up link, never on Wi-Fi. A session closes after 30 minutes with nothing sent.
+Error codes: OFF (turned off), BUSY (all sessions in use), BADREQ, DNS, CONNECT, TIMEOUT, CLOCK (clock not set), CERT (certificate check failed), TLS (other handshake failure), NOWIFI. Pollen only listens on the dial-up link, never on Wi-Fi. A session closes after 30 minutes with nothing sent.
+
+### Secure IR link
+
+On port 4444 the same requests go inside TLS 1.3 with a key shared between Pollen and the PDA (PSK, TLS_CHACHA20_POLY1305_SHA256, X25519, no certificates). To pair a PDA, choose Settings > Paired devices > Pair a device. Pollen makes a name like `dana-1` and a key, and shows the key once as 26 letters and digits until you press a button. Type the name and key into the app. Up to 8 devices can be paired.
+
+Settings > Paired devices, the Status web page and `devices` on the console list them, and remove them (`devices rm NAME`). The web page and `devices mv NAME NEW` rename them. The key is never shown again; to get a new one, remove the device and pair it again. An unknown name or wrong key is refused and logged as "unknown device NAME".
+
+Pollen hands out session tickets, good for 7 days, so the app can reconnect quickly with fresh keys. They're kept in memory only, so after a restart, or once any device is paired, removed or renamed, the app does one full handshake again.
+
+Once a device is paired, plain requests on port 4443 get `ERR OFF`. To allow them again, turn on Settings > Dial-up > Unsecured TLS1, the button on the Status web page or `tls plain on`. With no devices paired, 4443 works as before.
+
+At most 3 sessions run at once across both ports, and once a device is paired 4443 leaves one of them for 4444. When all 3 are in use, 4444 closes new connections without a TLS handshake. The handshake on 4444 has to finish within 30 seconds.
 
 ## Web pages
 
@@ -160,7 +172,7 @@ Pollen has a few plain web pages, made to work in old Palm browsers (Blazer, Xii
 - From the PDA while it's dialled in: http://192.168.250.1, no password.
 - From Wi-Fi: http://pollen.local (or Pollen's address, shown by `wifi`), user `pollen` and the web password.
 
-Wi-Fi can't use the pages until a web password is set, 4 to 64 characters. Set it on Pollen's screen in Settings > Web password, on the console with `webpass PASSWORD` (`webpass off` turns it off, `webpass` says if one is set), or on the Password page from the PDA.
+Wi-Fi can't use the pages until a web password is set, 4 to 64 characters. Set it on Pollen's screen in Settings > Wi-Fi > Web password, on the console with `webpass PASSWORD` (`webpass off` turns it off, `webpass` says if one is set), or on the Password page from the PDA.
 
 - Status: time, Wi-Fi, the call, the IR link, who has the drive, free space and the last thing that happened.
 - Wi-Fi: scan, pick a network or type one, and join. As on the screen, a new network is only saved once it works; reload the page to see how it went. Forget the saved one.

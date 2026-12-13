@@ -49,5 +49,6 @@ void test_led(void);
 void test_saver(void);
 void test_usbfiles(void);
 void test_tlsreq(void);
+void test_pairlist(void);
 
 #endif

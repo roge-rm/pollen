@@ -24,6 +24,7 @@
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "led.h"
+#include "pair.h"
 #include "tls.h"
 #include "tlsreq.h"
 #include "driver/uart.h"
@@ -1532,24 +1533,56 @@ static void cmd_usbmode(char *args)
     printf("usbmode: %s from the next restart\n", usb_mode_name(m));
 }
 
-// tls [on|off]: the TLS offload for pMail, saved to NVS.
+// tls [on|off], tls plain [on|off]: the TLS offload for pMail and plain
+// TLS1 on 4443 with devices paired, saved to NVS.
 static void cmd_tls(char *args)
 {
-    char *arg = args + strspn(args, " \t");
-    arg[strcspn(arg, " \t")] = 0;
-    if (strcmp(arg, "on") == 0 || strcmp(arg, "off") == 0) {
-        if (!tls_offload_set(strcmp(arg, "on") == 0)) {
-            printf("tls: couldn't save it\n");
-        }
-    } else if (*arg) {
-        printf("usage: tls [on | off]\n");
+    char *argv[3];
+    int n = cmdargs_split(args, argv, NULL, 3);
+    bool plain = n >= 1 && strcmp(argv[0], "plain") == 0;
+    const char *v = plain ? (n >= 2 ? argv[1] : NULL) : (n >= 1 ? argv[0] : NULL);
+    if (n < 0 || n > (plain ? 2 : 1) || (v && strcmp(v, "on") && strcmp(v, "off"))) {
+        printf("usage: tls [on | off], tls plain [on | off]\n");
         return;
+    }
+    if (v && !(plain ? tls_plain_set(strcmp(v, "on") == 0) : tls_offload_set(strcmp(v, "on") == 0))) {
+        printf("tls: couldn't save it\n");
     }
     tls_state st;
     tls_offload_status(&st);
-    printf("tls: offload %s, port %d, %d of %d sessions open, %lu since boot (%lu refused)\n",
-           tls_offload_on() ? "on" : "off", TLS_PORT, st.open, TLS_SESSIONS_MAX,
-           (unsigned long)st.total, (unsigned long)st.refused);
+    printf("tls: offload %s, ports %d and %d (secure), %d of %d sessions open, %lu since boot"
+           " (%lu refused)\n", tls_offload_on() ? "on" : "off", TLS_PORT, TLS_PSK_PORT, st.open,
+           TLS_SESSIONS_MAX, (unsigned long)st.total, (unsigned long)st.refused);
+    printf("tls: plain TLS1 on %d %s (setting %s, %d devices paired)\n", TLS_PORT,
+           tls_plain_allowed() ? "takes requests" : "answers ERR OFF", tls_plain_on() ? "on" : "off",
+           pair_count());
+}
+
+// devices, devices rm NAME, devices mv NAME NEW: devices paired for the
+// secure IR link. Pairing is in Settings, since the key goes on the screen.
+static void cmd_devices(char *args)
+{
+    char *argv[4];
+    int n = cmdargs_split(args, argv, NULL, 4);
+    pair_result r = PAIR_OK;
+    if (n == 2 && strcmp(argv[0], "rm") == 0) {
+        r = pair_forget(argv[1]);
+    } else if (n == 3 && strcmp(argv[0], "mv") == 0) {
+        r = pair_rename(argv[1], argv[2]);
+    } else if (n != 0) {
+        printf("usage: devices, devices rm NAME, devices mv NAME NEW\n");
+        return;
+    }
+    if (r != PAIR_OK) {
+        printf("devices: %s\n", pairlist_result_text(r));
+        return;
+    }
+    char names[PAIR_MAX][PAIR_ID_MAX + 1];
+    int count = pair_names(names);
+    printf("devices: %d of %d paired%s\n", count, PAIR_MAX, count ? ":" : ", pair one in Settings");
+    for (int i = 0; i < count; i++) {
+        printf("  %s\n", names[i]);
+    }
 }
 
 static void run_command(char *line)
@@ -1604,10 +1637,12 @@ static void run_command(char *line)
         cmd_webpass(args);
     } else if (strcmp(line, "tls") == 0) {
         cmd_tls(args);
+    } else if (strcmp(line, "devices") == 0) {
+        cmd_devices(args);
     } else if (*line) {
         printf("commands: ls, send PATH [ADDR], cancel, format yes, usb, usbmode [computer | drive],"
                " wifi [SSID PASSWORD | off], tz [TZ], net, phone, input, webpass [PASSWORD | off],"
-               " tls [on | off]\n");
+               " tls [on | off], tls plain [on | off], devices [rm NAME | mv NAME NEW]\n");
     }
 }
 
@@ -1741,6 +1776,9 @@ void app_main(void)
         ESP_LOGE(TAG, "no flash drives");
     }
 
+    if (!pair_init()) {
+        ESP_LOGE(TAG, "pairing: out of memory");
+    }
     // lwIP, PPP and Wi-Fi.
     ESP_ERROR_CHECK(esp_netif_init());
     bool ppp_ok = pppserver_init();

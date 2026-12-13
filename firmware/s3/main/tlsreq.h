@@ -15,6 +15,7 @@
 #define TLS_SESSIONS_MAX 3
 // Seconds.
 #define TLS_REQUEST_WAIT 10
+#define TLS_PSK_WAIT 30         // the PSK handshake on 4444, about 16 s on the Dana
 #define TLS_CONNECT_WAIT 15
 #define TLS_TOTAL_WAIT 40       // lookup, connect and handshake together
 #define TLS_IDLE_SECS (30 * 60)
