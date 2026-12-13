@@ -2,10 +2,9 @@
 
 A standalone, battery powered IrDA box for PDAs like the Palm.
 
-| Now | Beaming | Online | Beam to |
-|---|---|---|---|
+
 | ![The home screen with the clock, date and Wi-Fi network](docs/img/home-clock.png) | ![A file beaming to a Palm, with a progress bar, speed and time left](docs/img/home-beaming.png) | ![A call to the internet, with bytes in and out and a graph](docs/img/home-call.png) | ![Two PDAs found in front of Pollen](docs/img/beam-to.png) |
-| Inbox | Settings | Screensaver | Flash drive |
+|---|---|---|---|
 | ![The inbox list](docs/img/inbox.png) | ![The settings groups](docs/img/settings.png) | ![The Pollen screensaver](docs/img/saver-pollen.png) | ![A USB stick's files on Pollen's screen](docs/img/flash-drive.png) |
 
 - Internet: Pollen joins your Wi-Fi by itself, and the PDA dials up over IR to get online through it.
