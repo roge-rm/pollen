@@ -597,8 +597,20 @@ static void test_direct(void)
     CHECK_EQ(w.ppp_starts, 1);
     CHECK(strcmp(w.last_text[DIALUP_EV_DIRECT], "CLIENT") == 0);
     CHECK_EQ(w.dce, 0xb8);
+    // CLIENT again before the first 0x7e: answered again, not PPP data.
+    pda_type("CLIENT");
+    TEXT("CLIENTSERVER");
+    pda_type("CLI");
+    pda_type("ENT");
+    TEXT("CLIENTSERVER");
+    CHECK_EQ(w.ppp_rx_len, 0);
+    CHECK_EQ(w.ppp_starts, 1);
     pda_type("\x7e\xff\x03");
     CHECK_EQ(w.ppp_rx_len, 3);
+    // After a 0x7e it's all data.
+    pda_type("CLIENT");
+    CHECK_EQ(w.ppp_rx_len, 9);
+    TEXT("");
     CHECK_EQ(dialup_send(&w.d, (const uint8_t *)"\x7e\x7e", 2), 2);
     run(60);
     TEXT("\x7e\x7e");
@@ -622,8 +634,8 @@ static void test_direct(void)
     CHECK(w.d.direct);
     CHECK_EQ(w.ppp_starts, 2);
     CHECK(strcmp(w.last_text[DIALUP_EV_DIRECT], "PPP") == 0);
-    CHECK_EQ(w.ppp_rx_len, 3 + 5);
-    CHECK(memcmp(w.ppp_rx + 3, "\x7e\xff\x03\xc0\x21", 5) == 0);
+    CHECK_EQ(w.ppp_rx_len, 9 + 5);
+    CHECK(memcmp(w.ppp_rx + 9, "\x7e\xff\x03\xc0\x21", 5) == 0);
     TEXT("");
 
     // The PDA closes IrCOMM: PPP stops.

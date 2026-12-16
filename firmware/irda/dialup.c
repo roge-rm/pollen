@@ -239,6 +239,8 @@ static const modem_ops line_ops = {
 static void go_direct(dialup *d, const char *how)
 {
     d->direct = true;
+    d->flag_seen = false;
+    d->match_len = 0;
     d->calls++;
     d->out_len = 0;
     event(d, DIALUP_EV_DIRECT, 0, how);
@@ -280,9 +282,33 @@ static void port_from_guest(void *user, const uint8_t *data, size_t n)
     uint32_t now = now_ms(d);
     size_t i = 0;
     while (i < n) {
-        if (d->direct) {
+        if (d->direct && d->flag_seen) {
             line_rx(d, data + i, n - i, now);
             return;
+        }
+        if (d->direct) {
+            // Before the first 0x7e a repeated CLIENT is answered again and
+            // kept from PPP.
+            uint8_t b = data[i];
+            if (b == PPP_FLAG) {
+                if (d->match_len)
+                    line_rx(d, (const uint8_t *)client, d->match_len, now);
+                d->flag_seen = true;
+                d->match_len = 0;
+            } else if (b == (uint8_t)client[d->match_len]) {
+                i++;
+                if (++d->match_len == CLIENT_LEN) {
+                    d->match_len = 0;
+                    out_text(d, "CLIENTSERVER");
+                }
+            } else if (d->match_len) {
+                line_rx(d, (const uint8_t *)client, d->match_len, now);
+                d->match_len = 0;
+            } else {
+                line_rx(d, &b, 1, now);
+                i++;
+            }
+            continue;
         }
         if (d->mdm.state == MODEM_ONLINE) {
             modem_write(&d->mdm, data + i, n - i, now);

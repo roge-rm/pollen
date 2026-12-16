@@ -191,7 +191,7 @@ Without Wi-Fi, set the clock in Settings > Clock > Date & time. Turn the encoder
 
 ### On the Palm
 
-1. Prefs > Connection: make a new connection "Via IrCOMM to Modem" on Palm OS 3.5, or use the built-in "IR to Phone" on 4.x and later. "IR to a PC/Handheld" works too.
+1. Prefs > Connection: make a new connection "Via IrCOMM to Modem" on Palm OS 3.5, or use the built-in "IR to Phone" on 4.x and later. "IR to a PC/Handheld" works too, and so does Windows CE "Direct Connection" over IR.
 2. Prefs > Network: service PPP, that connection, any phone number, any user name and password. Under Details, Query DNS on and IP Address automatic.
 3. Tap Connect.
 

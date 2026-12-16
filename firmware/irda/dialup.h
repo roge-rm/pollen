@@ -100,6 +100,8 @@ typedef struct dialup {
     bool data_owed;
     // "CLIENT" matched so far on an idle modem.
     uint8_t match_len;
+    // Direct mode: a 0x7e has gone to PPP, so CLIENT is data from now on.
+    bool flag_seen;
     // Login prompt: stage 0 login, 1 password.
     unsigned login_stage;
     uint32_t login_start, prompt_at;
