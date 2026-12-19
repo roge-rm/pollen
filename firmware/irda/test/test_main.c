@@ -39,6 +39,7 @@ int main(void)
     test_jsonx();
     test_wikipage();
     test_wikitext();
+    test_wikidoc();
     test_gunzip();
     test_picture();
     test_pairlist();

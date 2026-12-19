@@ -86,6 +86,8 @@ bool wa_section_url(const char *lang, const char *title, int k, char *out, size_
 bool wa_full_url(const char *lang, const char *title, int k, char *out, size_t size);
 // The same with ?pollen_langs=1.
 bool wa_langs_url(const char *lang, const char *title, char *out, size_t size);
+// The same with ?pollen_save=pdb (or txt): the whole article as a file.
+bool wa_save_url(const char *lang, const char *title, bool txt, char *out, size_t size);
 // A Wikimedia host, whose rate limit Pollen keeps to.
 bool wa_wikimedia_host(const char *host);
 // "45 seconds", "3 minutes".

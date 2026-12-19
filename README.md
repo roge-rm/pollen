@@ -309,6 +309,7 @@ With Wikipedia mode on, Pollen doesn't fetch Wikipedia's own pages, which are fa
 - Search lists titles with a line from each. A title that matches goes straight to the article.
 - An article's first page has its picture (with pictures on), the infobox as short lines, the opening text and a list of its sections. Each section is a page of its own with links to the ones either side, and sections with nothing in them, like References, are left out.
 - Each page ends with Full version, which gets that section as Wikipedia shows it, with navigation boxes, references and the like taken out, for when Pollen's own page gets something wrong. Other languages lists the article in other languages.
+- Save: Palm Doc downloads the whole article as a `.pdb` for a Doc reader such as CSpotRun or TealDoc, with a bookmark for each section, and Save: Text as a `.txt` for Windows CE. A copy also goes in the outbox, so you can beam it after you hang up. If the computer has the drive at the time, there's no copy. Articles are cut at 512 KB of text.
 - History lists the last 50 articles you opened.
 
 An article costs one request to Wikipedia, two with pictures on, and moving between its sections costs none. If Wikipedia asks Pollen to slow down, the PDA gets a page saying how long to wait. Turn the mode off to get Wikipedia's pages through the normal filter.

@@ -10,7 +10,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
@@ -27,12 +29,15 @@
 #include "nvs.h"
 #include "pagesplit.h"
 #include "picture.h"
+#include "palmdoc.h"
 #include "pppserver.h"
+#include "storage.h"
 #include "tls.h"
 #include "urlx.h"
 #include "webform.h"
 #include "wifi.h"
 #include "wikiart.h"
+#include "wikidoc.h"
 #include "wikipage.h"
 
 static const char *TAG = "proxy";
@@ -70,6 +75,12 @@ static const char *TAG = "proxy";
 #define WIKI_WORK_MAX (640 * 1024)      // the converter's work memory at most
 #define WIKI_IB_SIZE 16384      // infobox lines
 #define WIKI_FULL_MAX (256 * 1024)      // a Full version page, filtered
+#define WIKI_SAVE_GAP_MS 1000  // between sections fetched alone for a saved article
+#define WIKI_SAVE_WORK (96 * 1024)  // wikitext a section fetched alone is converted from, at least
+#define WIKI_SAVE_SECS 16       // sections fetched alone for a saved article, at most
+#define WIKI_SAVE_FETCH_MS 30000    // and the time spent on them, at most
+#define DRIVE_WAIT_MS 5000      // the outbox copy waits this long for the drive
+#define FLASH_STACK 4096        // the flash task's stack, internal RAM
 #define WM_WAIT_MAX 600         // a Retry-After longer than this, in seconds, is cut
 // Milliseconds.
 #define TRY_TLS_MS 5000         // port 443 for an http:// address
@@ -169,6 +180,7 @@ typedef struct {
     int pda;
     urlx_mode mode;
     bool ok;                // the PDA's side still takes data
+    SemaphoreHandle_t flash_done;   // given by the flash task after this worker's job
 } wctx;
 
 static volatile bool proxy_on;
@@ -272,6 +284,46 @@ static void set_error(const char *fmt, ...)
     memcpy(last_error, buf, sizeof(buf));
     portEXIT_CRITICAL(&lock);
     ESP_LOGW(TAG, "%s", buf);
+}
+
+// --- Flash ---
+
+// The workers' stacks are in PSRAM, and a flash write or read (NVS, files
+// under /data) disables the cache, which asserts on such a task. Workers
+// hand those jobs to the flash task, whose stack is internal, and wait for
+// them. The job's data can stay in PSRAM.
+typedef struct {
+    void (*fn)(void *arg);
+    void *arg;
+    SemaphoreHandle_t done;
+} flash_job;
+
+static QueueHandle_t flash_q;
+
+static void flash_task(void *arg)
+{
+    for (;;) {
+        flash_job j;
+        if (xQueueReceive(flash_q, &j, portMAX_DELAY) == pdTRUE) {
+            j.fn(j.arg);
+            xSemaphoreGive(j.done);
+            if (uxTaskGetStackHighWaterMark(NULL) < 512) {
+                ESP_LOGW(TAG, "flash task: %u bytes of stack left", (unsigned)uxTaskGetStackHighWaterMark(NULL));
+            }
+        }
+    }
+}
+
+// Runs fn(arg) on the flash task and waits for it to finish. False (fn not
+// run) if there's no flash task.
+static bool flash_run(wctx *w, void (*fn)(void *arg), void *arg)
+{
+    flash_job j = {fn, arg, w->flash_done};
+    if (!flash_q || !w->flash_done || xQueueSend(flash_q, &j, portMAX_DELAY) != pdTRUE) {
+        return false;
+    }
+    xSemaphoreTake(w->flash_done, portMAX_DELAY);
+    return true;
 }
 
 // --- Settings ---
@@ -2237,6 +2289,247 @@ static void wiki_full(wctx *w, const char *lang, const char *title, int k)
     art_put(e);
 }
 
+// --- Save: the whole article as a file ---
+
+// A section past the kept wikitext, asked for alone into w->wk.art (free
+// while saving: art_fetch is done with it).
+typedef struct {
+    wctx *w;
+    const char *lang;
+    bool have;
+    int fetched;            // sections fetched alone so far
+    int64_t start;          // when the first one was asked for, 0 before
+    bool capped;            // stopped at WIKI_SAVE_SECS or WIKI_SAVE_FETCH_MS
+} save_fetch;
+
+static void save_fetch_free(save_fetch *f)
+{
+    if (f->have) {
+        heap_caps_free(f->w->wk.art.text);
+        heap_caps_free(f->w->wk.art.sec);
+        f->have = false;
+    }
+}
+
+static bool save_fetch_cb(void *user, const wa_article *a, int k, const char **s, size_t *n)
+{
+    save_fetch *f = user;
+    wctx *w = f->w;
+    save_fetch_free(f);
+    char q[WP_TITLE_MAX * 3 + 1];
+    if (!urlx_qenc(a->title, strlen(a->title), q, sizeof(q))) {
+        return false;
+    }
+    if (!f->start) {
+        f->start = now_ms();
+    }
+    if (f->fetched >= WIKI_SAVE_SECS || now_ms() - f->start >= WIKI_SAVE_FETCH_MS) {
+        ESP_LOGW(TAG, "save %s: stopped after %d sections fetched alone", a->title, f->fetched);
+        f->capped = true;
+        return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(WIKI_SAVE_GAP_MS));
+    if (pda_gone(w)) {
+        return false;
+    }
+    f->fetched++;
+    snprintf(w->next, sizeof(w->next),
+             "https://%s.wikipedia.org/w/api.php?action=parse&page=%s&prop=wikitext&section=%u"
+             "&formatversion=2&format=json",
+             f->lang, q, (unsigned)a->sec[k - 1].index);
+    wa_article *x = &w->wk.art;
+    wa_article_init(x, ps_grow, WIKI_TEXT_MAX);
+    f->have = true;
+    fail why = {TLS_ERR_CONNECT, ""};
+    int status = api_get(w, w->next, &x->j, &why);
+    if (status != 200 || x->error[0] || x->oom) {
+        ESP_LOGW(TAG, "save %s: section %d: status %d%s", a->title, k, status, x->oom ? ", out of memory" : "");
+        return false;
+    }
+    *s = x->text ? x->text : "";
+    *n = wa_own_part(*s, x->len);
+    return true;
+}
+
+// outbox/name, or outbox/base-N.ext if that's taken, in path. One of
+// them that is already size bytes is taken, to be replaced: the same
+// article saved again.
+static bool outbox_path(const char *name, size_t size, char *path, size_t path_size)
+{
+    const char *dot = strrchr(name, '.');
+    size_t base = dot && dot != name ? (size_t)(dot - name) : strlen(name);
+    for (int i = 0; i < 1000; i++) {
+        struct stat st;
+        if (i) {
+            snprintf(path, path_size, STORAGE_OUTBOX "/%.*s-%d%s", (int)base, name, i, name + base);
+        } else {
+            snprintf(path, path_size, STORAGE_OUTBOX "/%s", name);
+        }
+        if (stat(path, &st) != 0 || (S_ISREG(st.st_mode) && (size_t)st.st_size == size)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+typedef struct {
+    wctx *w;
+    const char *name;
+    const uint8_t *data;
+    size_t n;
+    const wd_doc *d;
+} outbox_job;
+
+// On the flash task, holding the drive.
+static void outbox_write(void *arg)
+{
+    outbox_job *o = arg;
+    wctx *w = o->w;
+    char *path = w->tmp;
+    FILE *fp = NULL;
+    bool ok = storage_available() && outbox_path(o->name, o->n, path, sizeof(w->tmp)) && (fp = fopen(path, "wb"));
+    if (ok && o->data) {
+        ok = fwrite(o->data, 1, o->n, fp) == o->n;
+    } else if (ok) {
+        size_t pos = 0, k;
+        while (ok && (k = wd_crlf_next(o->d, &pos, (char *)w->io, sizeof(w->io))) > 0) {
+            ok = fwrite(w->io, 1, k, fp) == k;
+        }
+    }
+    if (fp && fclose(fp) != 0) {
+        ok = false;
+    }
+    if (fp && !ok) {
+        unlink(path);
+    }
+    if (ok) {
+        ESP_LOGI(TAG, "save: %s in the outbox", path);
+    } else {
+        ESP_LOGW(TAG, "save %s: couldn't write it to the outbox", o->name);
+    }
+    storage_refresh_free();
+}
+
+// A copy in the outbox, to beam after the call: data, or d's text with
+// CRLF when data is NULL, n bytes. Skipped, and logged, when the computer
+// has the drive.
+static void save_outbox(wctx *w, const char *name, const uint8_t *data, size_t n, const wd_doc *d)
+{
+    if (!storage_acquire_wait(DRIVE_WAIT_MS)) {
+        ESP_LOGW(TAG, "save %s: the computer has the drive, no copy in the outbox", name);
+        return;
+    }
+    outbox_job o = {w, name, data, n, d};
+    if (!flash_run(w, outbox_write, &o)) {
+        ESP_LOGW(TAG, "save %s: no flash task, no copy in the outbox", name);
+    }
+    storage_release();
+}
+
+// The whole article as a Palm Doc (or with txt a text file) for the
+// browser to download, and a copy in the outbox. Sections past the kept
+// wikitext are fetched one at a time.
+static void wiki_save(wctx *w, const char *lang, const char *title, bool txt)
+{
+    wiki_art *e = art_fetch(w, lang, title);
+    if (!e) {
+        return;
+    }
+    const wa_article *a = &e->a;
+    size_t big = 0;
+    bool alone = false;
+    for (int k = 0; k <= a->nsec; k++) {
+        const char *s;
+        size_t n;
+        if (wa_section_text(a, k, &s, &n)) {
+            big = n > big ? n : big;
+        } else {
+            alone = true;
+        }
+    }
+    if (alone && big < WIKI_SAVE_WORK) {
+        big = WIKI_SAVE_WORK;
+    }
+    wd_mem m = {.m = {.wsize = wt_work_size(big), .ibsize = WIKI_IB_SIZE}, .hsize = 2 * big + 32768};
+    m.m.wsize = m.m.wsize > WIKI_WORK_MAX ? WIKI_WORK_MAX : m.m.wsize;
+    m.hsize = m.hsize > OUT_MAX ? OUT_MAX : m.hsize;
+    m.m.work = ps_alloc(m.m.wsize);
+    m.m.ib = ps_alloc(m.m.ibsize);
+    m.html = ps_alloc(m.hsize);
+    char *text = ps_alloc(WD_TEXT_MAX + WD_SLACK);
+    pd_mark *marks = ps_alloc(WD_MARKS_MAX * sizeof(pd_mark));
+    uint8_t *pdb = NULL;
+    pd_work *pw = NULL;
+    size_t size = 0;
+    if (!m.m.work || !m.m.ib || !m.html || !text || !marks) {
+        oom_page(w);
+        goto done;
+    }
+    int64_t t0 = now_ms();
+    wp_ctx c = {.mode = w->mode, .lang = lang};
+    wd_doc d;
+    wd_init(&d, text, WD_TEXT_MAX + WD_SLACK, marks, WD_MARKS_MAX);
+    save_fetch f = {.w = w, .lang = lang};
+    bool whole = wd_article(&d, a, &c, &m, save_fetch_cb, &f);
+    save_fetch_free(&f);
+    // The converter's memory isn't needed for the file.
+    heap_caps_free(m.m.work);
+    heap_caps_free(m.html);
+    m.m.work = m.html = NULL;
+    char name[WD_FILE_BASE + 8];
+    wd_file_name(a->title, txt ? ".txt" : ".pdb", name, sizeof(name));
+    if (!txt) {
+        size = pd_max_size(d.len, d.nmarks);
+        pdb = ps_alloc(size);
+        pw = ps_alloc(sizeof(pd_work));
+        if (!pdb || !pw) {
+            oom_page(w);
+            goto done;
+        }
+        char db[PD_NAME_MAX + 1];
+        wd_db_name(a->title, db);
+        time_t now = time(NULL);
+        struct tm tm;
+        localtime_r(&now, &tm);
+        uint32_t pt = pd_time(tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+        size = pd_build(db, (const uint8_t *)d.buf, d.len, d.marks, d.nmarks, pt, pw, pdb, size);
+    } else {
+        size = wd_crlf_size(&d);
+    }
+    ESP_LOGI(TAG, "save %s: %u bytes of text, %d bookmarks, file %u bytes%s%s, in %d ms", name, (unsigned)d.len,
+             d.nmarks, (unsigned)size, d.cut ? ", cut" : "", whole ? "" : ", not whole", (int)(now_ms() - t0));
+    char extra[WD_FILE_BASE + 96];
+    snprintf(extra, sizeof(extra), "Content-Disposition: attachment; filename=%s\r\nCache-Control: no-cache\r\n",
+             name);
+    bool sent = pda_head(w, 200, txt ? "text/plain; charset=windows-1252" : "application/vnd.palm",
+                         (long long)size, extra);
+    if (sent && txt) {
+        size_t pos = 0, k;
+        while (sent && (k = wd_crlf_next(&d, &pos, (char *)w->io, sizeof(w->io))) > 0) {
+            sent = pda_send(w, w->io, k);
+        }
+    } else if (sent) {
+        sent = pda_send(w, pdb, size);
+    }
+    // The copy only of a file that's all there (the fetch cap is a choice;
+    // a failed fetch, a 429 or the PDA hanging up mid-way isn't) and that
+    // was all sent. A browser may close as soon as it has it all.
+    if ((whole || f.capped) && sent) {
+        save_outbox(w, name, txt ? NULL : pdb, size, &d);
+    } else {
+        ESP_LOGW(TAG, "save %s: not whole or not sent, no copy in the outbox", name);
+    }
+done:
+    heap_caps_free(m.m.work);
+    heap_caps_free(m.m.ib);
+    heap_caps_free(m.html);
+    heap_caps_free(text);
+    heap_caps_free(marks);
+    heap_caps_free(pdb);
+    heap_caps_free(pw);
+    art_put(e);
+}
+
 // Answers w->url itself if it is one of Wikipedia mode's addresses.
 static bool wiki_route(wctx *w)
 {
@@ -2286,13 +2579,15 @@ static bool wiki_route(wctx *w)
         if (kind < 0) {
             return false;
         }
-        if (kind == 1 && !rt->section && !rt->langs && !rt->full) {
+        if (kind == 1 && !rt->section && !rt->langs && !rt->full && !rt->save) {
             wiki_use_lang(lang);
             wiki_feed(w, lang);
             return true;
         }
         wiki_use_lang(lang);
-        if (rt->full) {
+        if (rt->save) {
+            wiki_save(w, lang, rt->text, rt->save == 't');
+        } else if (rt->full) {
             wiki_full(w, lang, rt->text, rt->section);
         } else {
             wiki_article(w, lang, rt->text, rt->section, rt->langs);
@@ -2305,9 +2600,27 @@ static bool wiki_route(wctx *w)
 
 // History and the last language to NVS, at most once a WIKI_SAVE_MS and
 // when a call ends: NVS writes stall the flash cache on both cores, which
-// IrLAP feels. The write runs without the lock; if it fails, the history
-// stays dirty for the next time.
-static void wiki_save_if_due(void)
+// IrLAP feels. The write runs on the flash task without the lock; if it
+// fails, the history stays dirty for the next time.
+typedef struct {
+    size_t n;
+    const char *lang;
+    bool ok;
+} hist_job;
+
+static void wiki_hist_write(void *arg)
+{
+    hist_job *j = arg;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        esp_err_t e = j->n ? nvs_set_blob(h, "wiki_hist", wiki->save_buf, j->n) : nvs_erase_key(h, "wiki_hist");
+        j->ok = (e == ESP_OK || e == ESP_ERR_NVS_NOT_FOUND) && nvs_set_str(h, "wiki_lang", j->lang) == ESP_OK &&
+                nvs_commit(h) == ESP_OK;
+        nvs_close(h);
+    }
+}
+
+static void wiki_save_if_due(wctx *w)
 {
     if (!wiki) {
         return;
@@ -2328,14 +2641,9 @@ static void wiki_save_if_due(void)
     wiki->saving = true;
     xSemaphoreGive(wiki->lock);
 
-    nvs_handle_t h;
-    bool ok = false;
-    if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
-        esp_err_t e = n ? nvs_set_blob(h, "wiki_hist", wiki->save_buf, n) : nvs_erase_key(h, "wiki_hist");
-        ok = (e == ESP_OK || e == ESP_ERR_NVS_NOT_FOUND) && nvs_set_str(h, "wiki_lang", lang) == ESP_OK &&
-             nvs_commit(h) == ESP_OK;
-        nvs_close(h);
-    }
+    hist_job j = {n, lang, false};
+    flash_run(w, wiki_hist_write, &j);
+    bool ok = j.ok;
     xSemaphoreTake(wiki->lock, portMAX_DELAY);
     wiki->saving = false;
     wiki->saved_ms = now_ms();
@@ -2768,7 +3076,7 @@ static void worker_task(void *arg)
         job j;
         // Worker 0 wakes now and then to save the Wikipedia history.
         if (xQueueReceive(jobs, &j, w->index == 0 ? pdMS_TO_TICKS(WIKI_CHECK_MS) : portMAX_DELAY) != pdTRUE) {
-            wiki_save_if_due();
+            wiki_save_if_due(w);
             continue;
         }
         w->ok = true;
@@ -2796,7 +3104,7 @@ static void worker_task(void *arg)
             heap_caps_free(j.body);
             atomic_fetch_sub(&go_jobs, 1);
         }
-        wiki_save_if_due();
+        wiki_save_if_due(w);
         // Big pages leave a big buffer; the next fetch starts small.
         if (w->out_cap > 64 * 1024) {
             heap_caps_free(w->out);
@@ -2994,11 +3302,17 @@ bool webproxy_init(void)
     if (!cache_lock || !pic_lock || !q) {
         return false;
     }
+    // Internal RAM: the stack of the task that does the workers' NVS and
+    // file writes.
+    flash_q = xQueueCreate(WORKERS, sizeof(flash_job));
+    if (!flash_q || xTaskCreatePinnedToCore(flash_task, "proxy flash", FLASH_STACK, NULL, 2, NULL, 0) != pdPASS) {
+        return false;
+    }
     // Set before any worker or the listener runs, they block on it at once.
     jobs = q;
     for (int i = 0; i < WORKERS; i++) {
         wctx *w = heap_caps_calloc(1, sizeof(wctx), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!w) {
+        if (!w || !(w->flash_done = xSemaphoreCreateBinary())) {
             return false;
         }
         w->index = i;

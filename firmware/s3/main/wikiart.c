@@ -321,6 +321,16 @@ bool wa_langs_url(const char *lang, const char *title, char *out, size_t size)
     return w > 0 && (size_t)w < size - n;
 }
 
+bool wa_save_url(const char *lang, const char *title, bool txt, char *out, size_t size)
+{
+    if (!wp_article_url(lang, title, strlen(title), out, size)) {
+        return false;
+    }
+    size_t n = strlen(out);
+    int w = snprintf(out + n, size - n, "?pollen_save=%s", txt ? "txt" : "pdb");
+    return w > 0 && (size_t)w < size - n;
+}
+
 bool wa_wikimedia_host(const char *host)
 {
     static const char *const sites[] = {
@@ -416,6 +426,15 @@ static void put_tail(const wa_article *a, int k, const wp_ctx *c, wp_buf *b)
     wp_puts(b, "<p>");
     if (wa_langs_url(c->lang, a->title, abs, sizeof(abs))) {
         put_link(b, c, abs, "Other languages");
+    }
+    // The whole article as a file.
+    if (wa_save_url(c->lang, a->title, false, abs, sizeof(abs))) {
+        wp_puts(b, "<br>\nSave: ");
+        put_link(b, c, abs, "Palm Doc");
+        if (wa_save_url(c->lang, a->title, true, abs, sizeof(abs))) {
+            wp_puts(b, " | ");
+            put_link(b, c, abs, "Text");
+        }
     }
     if (k >= 0 && wa_full_url(c->lang, a->title, k, abs, sizeof(abs))) {
         wp_puts(b, "<br>\n");

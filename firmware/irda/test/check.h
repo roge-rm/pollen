@@ -58,6 +58,7 @@ void test_pagesplit(void);
 void test_jsonx(void);
 void test_wikipage(void);
 void test_wikitext(void);
+void test_wikidoc(void);
 void test_gunzip(void);
 void test_picture(void);
 

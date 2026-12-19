@@ -55,6 +55,7 @@ typedef struct {
     int section;                    // WR_ARTICLE: 0 for the first page, else ?pollen_section=N or ?pollen_full=N
     bool full;                      // WR_ARTICLE: ?pollen_full=N, section N as Wikipedia's HTML
     bool langs;                     // WR_ARTICLE: ?pollen_langs, its other languages
+    char save;                      // WR_ARTICLE: ?pollen_save=pdb ('p') or txt ('t'), the whole article as a file
     bool clear;                     // WR_HISTORY: clear it first
     char set_lang[WP_LANG_MAX + 1]; // WR_PORTAL: language chosen, or ""
 } wp_route;
@@ -62,7 +63,8 @@ typedef struct {
 // What an absolute http or https address is to Wikipedia mode. Titles
 // have '_' as spaces. Query text taken as UTF-8 when it is valid UTF-8,
 // else as Windows-1252 typed on the PDA. An article address with any query
-// but ?pollen_section=N, ?pollen_full=N or ?pollen_langs=1 isn't ours.
+// but ?pollen_section=N, ?pollen_full=N, ?pollen_langs=1 or ?pollen_save=pdb|txt
+// isn't ours.
 void wp_route_url(const char *url, wp_route *r);
 
 // Title as Wikipedia writes it: '_' for ' ', the first letter not changed.

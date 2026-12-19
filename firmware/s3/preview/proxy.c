@@ -7,6 +7,7 @@
 // proxytool pic PICTURE OUT.gif [grey|colour] [width]
 // proxytool wikifeed LANG [OUTDIR] [REPLY.json] [go|proxy]
 // proxytool wiki LANG TITLE [SECTION|all|langs|fullN] [OUTDIR] [REPLY.json] [go|proxy] [pics]
+// proxytool wikidoc LANG TITLE [OUTDIR] [REPLY.json]
 //
 // The API is asked for gzip, as Pollen asks, and the reply saved as it
 // came; gzipped replies are inflated with gunzip.c as they are read.
@@ -24,6 +25,7 @@
 #include "httpx.h"
 #include "picture.h"
 #include "wikiart.h"
+#include "wikidoc.h"
 #include "wikipage.h"
 
 #define WIKI_OUT "/srv/downloads/temp/debug/pollen/proxy"
@@ -420,6 +422,148 @@ static int wiki(int argc, char **argv)
     return 0;
 }
 
+// A section past the kept wikitext, fetched alone as Pollen does.
+typedef struct {
+    const char *lang, *dir, *safe;
+    wa_article x;
+    bool have;
+} doc_fetch;
+
+static bool doc_fetch_cb(void *user, const wa_article *a, int k, const char **s, size_t *n)
+{
+    doc_fetch *f = user;
+    if (f->have) {
+        free(f->x.text);
+        free(f->x.sec);
+        f->have = false;
+    }
+    char q[WP_TITLE_MAX * 3], url[URLX_MAX], file[1024];
+    if (!urlx_qenc(a->title, strlen(a->title), q, sizeof(q))) {
+        return false;
+    }
+    snprintf(url, sizeof(url),
+             "https://%s.wikipedia.org/w/api.php?action=parse&page=%s&prop=wikitext&section=%u"
+             "&formatversion=2&format=json",
+             f->lang, q, (unsigned)a->sec[k - 1].index);
+    snprintf(file, sizeof(file), "%s/wiki-%s-%s-sec%d.json", f->dir, f->lang, f->safe, k);
+    if (!curl_json(url, file)) {
+        return false;
+    }
+    wa_article_init(&f->x, grow, 768 * 1024);
+    f->have = true;
+    bool ok;
+    feed_file(file, &f->x.j, &ok);
+    if (!ok || f->x.error[0]) {
+        return false;
+    }
+    *s = f->x.text ? f->x.text : "";
+    *n = wa_own_part(*s, f->x.len);
+    return true;
+}
+
+// The whole article as Save makes it: a Palm Doc and a CRLF text file.
+static int wikidoc(int argc, char **argv)
+{
+    if (argc < 4 || !wp_lang_valid(argv[2], strlen(argv[2]))) {
+        fprintf(stderr, "usage: %s wikidoc LANG TITLE [OUTDIR] [REPLY.json]\n", argv[0]);
+        return 2;
+    }
+    const char *lang = argv[2], *title = argv[3];
+    const char *dir = argc > 4 && *argv[4] ? argv[4] : WIKI_OUT;
+    const char *given = argc > 5 && *argv[5] ? argv[5] : NULL;
+    mkdir(dir, 0755);
+    char safe[128];
+    size_t k = 0;
+    for (const char *p = title; *p && k + 1 < sizeof(safe); p++) {
+        safe[k++] = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ? *p : '_';
+    }
+    safe[k] = 0;
+    char q[WP_TITLE_MAX * 3], url[URLX_MAX], reply[1024];
+    if (!urlx_qenc(title, strlen(title), q, sizeof(q))) {
+        return 2;
+    }
+    if (given) {
+        snprintf(reply, sizeof(reply), "%s", given);
+    } else {
+        snprintf(url, sizeof(url),
+                 "https://%s.wikipedia.org/w/api.php?action=parse&page=%s&prop=sections|wikitext&redirects=1"
+                 "&formatversion=2&format=json",
+                 lang, q);
+        snprintf(reply, sizeof(reply), "%s/wiki-%s-%s.json", dir, lang, safe);
+        if (!curl_json(url, reply)) {
+            return 1;
+        }
+    }
+    static wa_article a;
+    wa_article_init(&a, grow, 768 * 1024);
+    bool ok;
+    size_t raw = feed_file(reply, &a.j, &ok);
+    wa_locate(&a);
+    if (!ok || a.error[0] || !a.title[0]) {
+        fprintf(stderr, "no article: %s %s\n", a.error, a.info);
+        return 1;
+    }
+    printf("reply %zu bytes: %s, %zu bytes of wikitext%s, %d sections\n", raw, a.title, a.len, a.cut ? " (cut)" : "",
+           a.nsec);
+    wp_ctx c = {.mode = URLX_GO, .lang = lang};
+    static wd_mem m;
+    m.m.wsize = wt_work_size(a.len > 96 * 1024 ? a.len : 96 * 1024);
+    m.m.ibsize = 16384;
+    m.hsize = 2 * (a.len > 96 * 1024 ? a.len : 96 * 1024) + 32768;
+    m.m.work = malloc(m.m.wsize);
+    m.m.ib = malloc(m.m.ibsize);
+    m.html = malloc(m.hsize);
+    wa_mem em = m.m;
+    em.wsize = wt_work_size(WA_EMPTY_MAX);
+    wa_mark_empty(&a, &c, &em);
+    static char text[WD_TEXT_MAX + WD_SLACK];
+    static pd_mark marks[WD_MARKS_MAX];
+    static wd_doc d;
+    wd_init(&d, text, sizeof(text), marks, WD_MARKS_MAX);
+    static doc_fetch f;
+    f.lang = lang;
+    f.dir = dir;
+    f.safe = safe;
+    bool whole = wd_article(&d, &a, &c, &m, doc_fetch_cb, &f);
+    char name[WD_FILE_BASE + 8];
+    wd_file_name(a.title, ".pdb", name, sizeof(name));
+    size_t size = pd_max_size(d.len, d.nmarks);
+    uint8_t *pdb = malloc(size);
+    static pd_work pw;
+    char db[PD_NAME_MAX + 1];
+    wd_db_name(a.title, db);
+    time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    uint32_t pt = pd_time(tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+    size = pd_build(db, (const uint8_t *)d.buf, d.len, d.marks, d.nmarks, pt, &pw, pdb, size);
+    write_file(dir, name, (const char *)pdb, size);
+    printf("%s/%s: %zu bytes, \"%s\", %d bookmarks\n", dir, name, size, db, d.nmarks);
+    size_t tsize = wd_crlf_size(&d);
+    char *crlf = malloc(tsize);
+    size_t pos = 0, n, o = 0;
+    while ((n = wd_crlf_next(&d, &pos, crlf + o, tsize - o)) > 0) {
+        o += n;
+    }
+    wd_file_name(a.title, ".txt", name, sizeof(name));
+    write_file(dir, name, crlf, o);
+    printf("%s/%s: %zu bytes\n", dir, name, o);
+    printf("text %zu bytes%s%s, Palm Doc %.0f%% of the text\n", d.len, d.cut ? ", cut at 512 KB" : "",
+           whole ? "" : ", not whole (a fetch failed)", d.len ? 100.0 * (double)size / (double)d.len : 0.0);
+    if (f.have) {
+        free(f.x.text);
+        free(f.x.sec);
+    }
+    free(crlf);
+    free(pdb);
+    free(m.m.work);
+    free(m.m.ib);
+    free(m.html);
+    free(a.text);
+    free(a.sec);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "pic")) {
@@ -427,6 +571,9 @@ int main(int argc, char **argv)
     }
     if (argc > 1 && !strcmp(argv[1], "wikifeed")) {
         return wikifeed(argc, argv);
+    }
+    if (argc > 1 && !strcmp(argv[1], "wikidoc")) {
+        return wikidoc(argc, argv);
     }
     if (argc > 1 && !strcmp(argv[1], "wiki")) {
         return wiki(argc, argv);

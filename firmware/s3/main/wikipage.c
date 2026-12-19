@@ -378,6 +378,9 @@ void wp_route_url(const char *url, wp_route *r)
                 r->full = full;
             } else if (qparam(q, ql, "pollen_langs", &vl) && ql <= 14) {
                 r->langs = true;
+            } else if ((v = qparam(q, ql, "pollen_save", &vl)) && vl == 3 && ql == 15 &&
+                       (!memcmp(v, "pdb", 3) || !memcmp(v, "txt", 3))) {
+                r->save = v[0] == 'p' ? 'p' : 't';
             } else {
                 return;
             }
