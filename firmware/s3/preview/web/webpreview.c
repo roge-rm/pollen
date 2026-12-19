@@ -196,6 +196,8 @@ webproxy_pictures_mode webproxy_pictures(void) { return WEBPROXY_PICTURES_GREY; 
 bool webproxy_set_pictures(webproxy_pictures_mode m) { (void)m; return true; }
 int webproxy_picture_width(void) { return 160; }
 bool webproxy_set_picture_width(int width) { (void)width; return true; }
+bool webproxy_wiki(void) { return true; }
+bool webproxy_set_wiki(bool on) { (void)on; return true; }
 static const char g_devs[][PAIR_ID_MAX + 1] = {"dana-1", "office-dana"};
 int pair_names(char names[PAIR_MAX][PAIR_ID_MAX + 1])
 {

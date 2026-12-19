@@ -91,7 +91,7 @@ Settings are in groups:
 | Group | Settings |
 |---|---|
 | Wi-Fi | Network, Web password, Forget Wi-Fi |
-| Dial-up | Phone book, TLS offload, Unsecured TLS1, Web proxy, Pictures (off, grey, colour), Picture width (160, 320), Page size (16, 30, 60 KB) |
+| Dial-up | Phone book, TLS offload, Unsecured TLS1, Web proxy, Pictures (off, grey, colour), Picture width (160, 320), Page size (16, 30, 60 KB), Wikipedia mode |
 | Paired devices | Pair a device, then the paired devices |
 | Files | Open inbox, Save beams to, USB mode, Format storage |
 | Screen | Contrast (low, medium, high), Screensaver, Saver after (30 s to 5 min), Screen off (1 to 10 min, or never), LED |
@@ -294,10 +294,24 @@ Settings, on the device under Dial-up, on the Status web page or on the console:
 | Pictures | off, grey (16 greys, the default), colour (216 web colours) | `proxy pictures off\|grey\|colour` |
 | Picture width | 160 (the default) or 320 pixels | `proxy width 160\|320` |
 | Page size | 16, 30 (the default) or 60 KB a part | `proxy page 16\|30\|60` |
+| Wikipedia mode | on (the default) or off | `proxy wiki on\|off` |
 
 Pictures come as small GIFs. JPEG, PNG and GIF work; progressive JPEGs, WebP and SVG don't show. With pictures off, each one shows as its description in brackets, a link you can follow to see it. `proxy` on its own shows the fetches, bytes in and out and the last error.
 
 What you type into a page, passwords included, crosses the IR link unencrypted, as with TLS offload on port 4443.
+
+### Wikipedia
+
+With Wikipedia mode on, Pollen doesn't fetch Wikipedia's own pages, which are far too big for a PDA. It asks Wikipedia's API for only the text and makes small pages of its own:
+
+- www.wikipedia.org is a page with a search box, a choice of language, and links to Today, Random and History.
+- Today, at xx.wikipedia.org or its main page, has the article of the day, the most read articles, the news and On this day.
+- Search lists titles with a line from each. A title that matches goes straight to the article.
+- An article's first page has its picture (with pictures on), the infobox as short lines, the opening text and a list of its sections. Each section is a page of its own with links to the ones either side, and sections with nothing in them, like References, are left out.
+- Each page ends with Full version, which gets that section as Wikipedia shows it, with navigation boxes, references and the like taken out, for when Pollen's own page gets something wrong. Other languages lists the article in other languages.
+- History lists the last 50 articles you opened.
+
+An article costs one request to Wikipedia, two with pictures on, and moving between its sections costs none. If Wikipedia asks Pollen to slow down, the PDA gets a page saying how long to wait. Turn the mode off to get Wikipedia's pages through the normal filter.
 
 ## Web pages
 
@@ -342,7 +356,7 @@ Work in progress. On a Palm T|X so far: beaming both ways at up to 115200, the U
 
 ## Credits
 
-The BBS phone book and the settings pages you open from the PDA are ideas from [RetroModem](https://github.com/BjornB2/retromodem). The web proxy is an idea from [RetroWEB](https://github.com/BjornB2/retroweb).
+The BBS phone book and the settings pages you open from the PDA are ideas from [RetroModem](https://github.com/BjornB2/retromodem). The web proxy is an idea from [RetroWEB](https://github.com/BjornB2/retroweb), and its Wikipedia mode borrows ideas from [WikiReader](https://github.com/nsh07/WikiReader).
 
 ## Licence
 

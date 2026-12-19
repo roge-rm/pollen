@@ -1561,8 +1561,8 @@ static void cmd_tls(char *args)
 }
 
 // proxy [on|off], proxy pictures off|grey|colour, proxy width 160|320,
-// proxy page 16|30|60: the web proxy for the PDA's browser, saved to NVS,
-// and how it's doing.
+// proxy page 16|30|60, proxy wiki on|off: the web proxy for the PDA's
+// browser, saved to NVS, and how it's doing.
 static void cmd_proxy(char *args)
 {
     static const char *const pics[] = {"off", "grey", "colour"};
@@ -1580,8 +1580,9 @@ static void cmd_proxy(char *args)
     bool pagekb = n == 2 && !strcmp(argv[0], "page") &&
                   (!strcmp(argv[1], "16") || !strcmp(argv[1], "30") || !strcmp(argv[1], "60"));
     bool onoff = n == 1 && (!strcmp(argv[0], "on") || !strcmp(argv[0], "off"));
-    if (n < 0 || (n > 0 && pic < 0 && !width && !pagekb && !onoff)) {
-        printf("usage: proxy [on | off | pictures off|grey|colour | width 160|320 | page 16|30|60]\n");
+    bool wiki = n == 2 && !strcmp(argv[0], "wiki") && (!strcmp(argv[1], "on") || !strcmp(argv[1], "off"));
+    if (n < 0 || (n > 0 && pic < 0 && !width && !pagekb && !onoff && !wiki)) {
+        printf("usage: proxy [on | off | pictures off|grey|colour | width 160|320 | page 16|30|60 | wiki on|off]\n");
         return;
     }
     bool saved = true;
@@ -1593,14 +1594,17 @@ static void cmd_proxy(char *args)
         saved = webproxy_set_picture_width(strcmp(argv[1], "320") ? 160 : 320);
     } else if (pagekb) {
         saved = webproxy_set_page_kb(atoi(argv[1]));
+    } else if (wiki) {
+        saved = webproxy_set_wiki(strcmp(argv[1], "on") == 0);
     }
     if (!saved) {
         printf("proxy: couldn't save it\n");
     }
     webproxy_state st;
     webproxy_status(&st);
-    printf("proxy: %s, port %d and /go, pages of %d KB, pictures %s %d px wide, %d fetching\n", st.on ? "on" : "off",
-           WEBPROXY_PORT, webproxy_page_kb(), pics[webproxy_pictures()], webproxy_picture_width(), st.busy);
+    printf("proxy: %s, port %d and /go, pages of %d KB, pictures %s %d px wide, Wikipedia mode %s, %d fetching\n",
+           st.on ? "on" : "off", WEBPROXY_PORT, webproxy_page_kb(), pics[webproxy_pictures()],
+           webproxy_picture_width(), webproxy_wiki() ? "on" : "off", st.busy);
     printf("proxy: %lu fetches, %lu errors, %lu KB in, %lu KB out, %d pages cached (%lu KB),"
            " %d hosts HTTP only, %lu pictures, %lu blank\n", (unsigned long)st.fetches, (unsigned long)st.errors,
            (unsigned long)st.kb_in, (unsigned long)st.kb_out, st.cached, (unsigned long)st.cache_kb,
@@ -1697,7 +1701,7 @@ static void run_command(char *line)
     } else if (*line) {
         printf("commands: ls, send PATH [ADDR], cancel, format yes, usb, usbmode [computer | drive],"
                " wifi [SSID PASSWORD | off], tz [TZ], net, phone, input, webpass [PASSWORD | off],"
-               " tls [on | off], tls plain [on | off], proxy [on | off | pictures off|grey|colour | width 160|320 | page 16|30|60], devices [rm NAME | mv NAME NEW]\n");
+               " tls [on | off], tls plain [on | off], proxy [on | off | pictures off|grey|colour | width 160|320 | page 16|30|60 | wiki on|off], devices [rm NAME | mv NAME NEW]\n");
     }
 }
 

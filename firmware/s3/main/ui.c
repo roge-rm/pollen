@@ -1165,6 +1165,7 @@ static bool draw_view(void)
         v->proxy_pics = (uint8_t)webproxy_pictures();
         v->proxy_picw = (uint16_t)webproxy_picture_width();
         v->proxy_page_kb = (uint8_t)webproxy_page_kb();
+        v->proxy_wiki = webproxy_wiki();
         v->ndev = pair_count();
         v->set_group = set_group;
         break;
@@ -1378,6 +1379,11 @@ static void press_setting(void)
         }
         break;
     }
+    case SET_PROXY_WIKI:
+        if (!webproxy_set_wiki(!webproxy_wiki())) {
+            message("Couldn't save it", "", SCR_SETTINGS);
+        }
+        break;
     case SET_USBMODE:
         usb_mode_next = usbhost_mode() == USB_MODE_DRIVE ? USB_MODE_COMPUTER : USB_MODE_DRIVE;
         confirm(ACT_USB_MODE, SCR_SETTINGS);

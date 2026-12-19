@@ -5,14 +5,28 @@
 //
 // proxytool PAGE.html URL OUTDIR [go|proxy] [charset] [page KB] [picture width, 0 for off]
 // proxytool pic PICTURE OUT.gif [grey|colour] [width]
+// proxytool wikifeed LANG [OUTDIR] [REPLY.json] [go|proxy]
+// proxytool wiki LANG TITLE [SECTION|all|langs|fullN] [OUTDIR] [REPLY.json] [go|proxy] [pics]
+//
+// The API is asked for gzip, as Pollen asks, and the reply saved as it
+// came; gzipped replies are inflated with gunzip.c as they are read.
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include "gunzip.h"
 #include "htmlfilter.h"
 #include "pagesplit.h"
+#include "httpx.h"
 #include "picture.h"
+#include "wikiart.h"
+#include "wikipage.h"
+
+#define WIKI_OUT "/srv/downloads/temp/debug/pollen/proxy"
 
 #define OUT_MAX (512 * 1024)
 
@@ -93,10 +107,329 @@ static int picture(int argc, char **argv)
     return ok ? 0 : 1;
 }
 
+// Fetches url with curl as Pollen asks the API (gzip), into file as it came.
+static bool curl_json(const char *url, const char *file)
+{
+    printf("%s\n", url);
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        execlp("curl", "curl", "-s", "-g", "-A", HTTPX_USER_AGENT, "-H", "Accept: application/json", "-H",
+               "Accept-Encoding: gzip", "-o", file, "-w", "HTTP %{http_code}, %{size_download} bytes\n", url,
+               (char *)NULL);
+        _exit(127);
+    }
+    int st = 0;
+    if (pid < 0 || waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st)) {
+        fprintf(stderr, "curl failed\n");
+        return false;
+    }
+    // Wikimedia's rate limit: a few seconds before the next request.
+    sleep(3);
+    return true;
+}
+
+static void inflated(void *user, const uint8_t *data, size_t n)
+{
+    jx_feed(user, data, n);
+}
+
+static size_t last_json;    // the JSON bytes in the last reply fed, inflated
+
+// A reply file fed to a reader, inflated if it is gzip; returns its size.
+static size_t feed_file(const char *file, jx *j, bool *ok)
+{
+    FILE *fp = fopen(file, "rb");
+    if (!fp) {
+        fprintf(stderr, "%s: %s\n", file, strerror(errno));
+        *ok = false;
+        return 0;
+    }
+    static gz z;
+    bool zipped = false, first = true, zok = true;
+    // In the sizes a TLS read gives.
+    uint8_t chunk[4096];
+    size_t raw = 0, n;
+    while ((n = fread(chunk, 1, sizeof(chunk), fp)) > 0) {
+        if (first) {
+            zipped = n >= 2 && chunk[0] == 0x1f && chunk[1] == 0x8b;
+            if (zipped) {
+                gz_init(&z, inflated, j);
+            }
+            first = false;
+        }
+        raw += n;
+        if (zipped) {
+            zok = zok && gz_feed(&z, chunk, n);
+        } else {
+            jx_feed(j, chunk, n);
+        }
+    }
+    fclose(fp);
+    last_json = zipped ? z.size : raw;
+    if (zipped) {
+        printf("  gzip: %zu bytes, %u inflated (%.0f%%)%s%s\n", raw, (unsigned)z.size,
+               z.size ? 100.0 * (double)raw / (double)z.size : 0.0, gz_done(&z) ? "" : ", not whole: ",
+               gz_done(&z) ? "" : (z.error ? z.error : "cut short"));
+        zok = zok && gz_done(&z);
+    }
+    *ok = jx_finish(j) && zok;
+    return raw;
+}
+
+// Today's feed for a language, fetched with curl as Pollen asks for it
+// (or read from REPLY.json), made into the page the PDA gets.
+static int wikifeed(int argc, char **argv)
+{
+    if (argc < 3 || !wp_lang_valid(argv[2], strlen(argv[2]))) {
+        fprintf(stderr, "usage: %s wikifeed LANG [OUTDIR] [REPLY.json] [go|proxy]\n", argv[0]);
+        return 2;
+    }
+    const char *lang = argv[2];
+    const char *dir = argc > 3 ? argv[3] : WIKI_OUT;
+    urlx_mode mode = argc > 5 && !strcmp(argv[5], "proxy") ? URLX_PROXY : URLX_GO;
+    mkdir(dir, 0755);
+    time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    static const char *const months[] = {"January", "February", "March",     "April",   "May",      "June",
+                                         "July",    "August",   "September", "October", "November", "December"};
+    char reply[1024];
+    if (argc > 4) {
+        snprintf(reply, sizeof(reply), "%s", argv[4]);
+    } else {
+        char url[256];
+        snprintf(url, sizeof(url), "https://%s.wikipedia.org/api/rest_v1/feed/featured/%04d/%02d/%02d", lang,
+                 tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+        snprintf(reply, sizeof(reply), "%s/wikifeed-%s.json", dir, lang);
+        if (!curl_json(url, reply)) {
+            return 1;
+        }
+    }
+    static wp_feed f;
+    wp_feed_init(&f);
+    bool ok;
+    size_t raw = feed_file(reply, &f.j, &ok);
+    static char body[64 * 1024], whole[70 * 1024];
+    wp_buf b;
+    wp_buf_init(&b, body, sizeof(body));
+    wp_ctx c = {.mode = mode, .lang = lang};
+    if (wp_feed_empty(&f)) {
+        wp_portal_page(&c, "Wikipedia has no feed for this language today.", &b);
+    } else {
+        char date[40];
+        snprintf(date, sizeof(date), "%d %s %d", tm.tm_mday, months[tm.tm_mon], tm.tm_year + 1900);
+        wp_feed_page(&f, &c, date, &b);
+    }
+    size_t wl = wp_wrap(whole, sizeof(whole), b.title, body, b.len);
+    char name[64];
+    snprintf(name, sizeof(name), "wikifeed-%s.html", lang);
+    if (!write_file(dir, name, whole, wl)) {
+        return 1;
+    }
+    printf("reply %zu bytes%s, page %zu bytes (%.1f%%)%s: %s/%s\n", raw, ok ? "" : " (bad JSON)", wl,
+           raw ? 100.0 * (double)wl / (double)raw : 0.0, wp_feed_empty(&f) ? ", no feed" : "", dir, name);
+    printf("featured %s, trending %d, news %d, on this day %d\n", f.tfa.title[0] ? "yes" : "no", f.nread, f.nnews,
+           f.nday);
+    return 0;
+}
+
+static void *grow(void *p, size_t n)
+{
+    return realloc(p, n);
+}
+
+// Wraps a page body as Pollen sends it, writes it and says how big it is.
+static size_t wiki_write(const char *dir, const char *name, const wp_buf *b)
+{
+    size_t size = b->len + 1024;
+    char *whole = malloc(size);
+    size_t wl = wp_wrap(whole, size, b->title, b->buf, b->len);
+    write_file(dir, name, whole, wl);
+    static ps_iter it;
+    static ps_part part;
+    int parts = 0;
+    ps_init(&it, b->buf, b->len, 30 * 1024 - 1024);
+    while (ps_next(&it, &part)) {
+        parts++;
+    }
+    printf("  %s: %zu bytes, %d part%s of 30 KB%s\n", name, wl, parts, parts == 1 ? "" : "s",
+           b->full ? " (cut short)" : "");
+    free(whole);
+    return wl;
+}
+
+// An article as Pollen makes it from the API: the first page, one section,
+// every section, or the languages list.
+static int wiki(int argc, char **argv)
+{
+    if (argc < 4 || !wp_lang_valid(argv[2], strlen(argv[2]))) {
+        fprintf(stderr, "usage: %s wiki LANG TITLE [SECTION|all|langs|fullN] [OUTDIR] [REPLY.json] [go|proxy] [pics]\n",
+                argv[0]);
+        return 2;
+    }
+    const char *lang = argv[2], *title = argv[3];
+    const char *which = argc > 4 ? argv[4] : "0";
+    const char *dir = argc > 5 && *argv[5] ? argv[5] : WIKI_OUT;
+    const char *given = argc > 6 && *argv[6] ? argv[6] : NULL;
+    urlx_mode mode = argc > 7 && !strcmp(argv[7], "proxy") ? URLX_PROXY : URLX_GO;
+    bool pics = argc > 8 && !strcmp(argv[8], "pics");
+    mkdir(dir, 0755);
+    char safe[128];
+    size_t k = 0;
+    for (const char *p = title; *p && k + 1 < sizeof(safe); p++) {
+        safe[k++] = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') ? *p : '_';
+    }
+    safe[k] = 0;
+    char q[WP_TITLE_MAX * 3], url[URLX_MAX], reply[1024];
+    if (!urlx_qenc(title, strlen(title), q, sizeof(q))) {
+        return 2;
+    }
+    if (given) {
+        snprintf(reply, sizeof(reply), "%s", given);
+    } else {
+        snprintf(url, sizeof(url),
+                 "https://%s.wikipedia.org/w/api.php?action=parse&page=%s&prop=sections|wikitext&redirects=1"
+                 "&formatversion=2&format=json",
+                 lang, q);
+        snprintf(reply, sizeof(reply), "%s/wiki-%s-%s.json", dir, lang, safe);
+        if (!curl_json(url, reply)) {
+            return 1;
+        }
+    }
+    static wa_article a;
+    wa_article_init(&a, grow, 768 * 1024);
+    bool ok;
+    size_t raw = feed_file(reply, &a.j, &ok);
+    wa_locate(&a);
+    printf("reply %zu bytes%s: %s, %zu bytes of wikitext%s, %d sections%s%s\n", raw, ok ? "" : " (bad JSON)",
+           a.title, a.len, a.cut ? " (cut)" : "", a.nsec, a.from[0] ? ", redirected from " : "", a.from);
+    for (int i = 0; i < a.nsec; i++) {
+        if (a.sec[i].off == WA_NOOFF) {
+            printf("  section %d (%s) not found in the text\n", i + 1, a.sec[i].line);
+        }
+    }
+    wp_ctx c = {.mode = mode, .lang = lang};
+    size_t bsize = 2 * a.len + 64 * 1024;
+    char *body = malloc(bsize);
+    wp_buf b;
+    wp_buf_init(&b, body, bsize);
+    char name[256];
+    if (a.error[0] || !a.title[0]) {
+        wa_error_page(title, a.error[0] ? a.error : "nothing", a.info, &c, &b);
+        snprintf(name, sizeof(name), "wiki-%s-%s.html", lang, safe);
+        wiki_write(dir, name, &b);
+        free(body);
+        return 0;
+    }
+    wa_mem m = {.wsize = wt_work_size(a.len), .ibsize = 16384};
+    m.work = malloc(m.wsize);
+    m.ib = malloc(m.ibsize);
+    wa_mark_empty(&a, &c, &m);
+    for (int i = 0; i < a.nsec; i++) {
+        if (a.sec[i].empty) {
+            printf("  section %d (%s) has no text%s\n", i + 1, a.sec[i].line,
+                   a.sec[i].hidden ? ", left out" : ", in the contents without a link");
+        }
+    }
+    if (!strncmp(which, "full", 4)) {
+        int s = atoi(which + 4);
+        if (s < 0 || s > a.nsec) {
+            fprintf(stderr, "no section %d\n", s);
+            return 1;
+        }
+        char qt[WP_TITLE_MAX * 3], ffile[1024];
+        urlx_qenc(a.title, strlen(a.title), qt, sizeof(qt));
+        snprintf(url, sizeof(url),
+                 "https://%s.wikipedia.org/w/api.php?action=parse&page=%s&section=%u&prop=text&disableeditsection=1"
+                 "&disablelimitreport=1&formatversion=2&format=json",
+                 lang, qt, s ? (unsigned)a.sec[s - 1].index : 0u);
+        snprintf(ffile, sizeof(ffile), "%s/wiki-%s-%s-full%d.json", dir, lang, safe, s);
+        if (!curl_json(url, ffile)) {
+            return 1;
+        }
+        free(body);
+        bsize = 256 * 1024;
+        body = malloc(bsize);
+        wp_buf_init(&b, body, bsize);
+        static wa_full x;
+        static hf f;
+        wa_full_start(&x, &f, &a, s, &c, pics, 160, &b);
+        size_t fraw = feed_file(ffile, &x.j, &ok);
+        wa_full_end(&x, &a, s, &c);
+        printf("full reply %zu bytes%s, %zu JSON%s%s%s\n", fraw, ok || x.cut ? "" : " (bad JSON)", last_json,
+               x.cut ? ", cut" : "", x.error[0] ? ", error " : "", x.error);
+        snprintf(name, sizeof(name), "wiki-%s-%s-full%d.html", lang, safe, s);
+        wiki_write(dir, name, &b);
+        free(a.text);
+        free(a.sec);
+        free(m.work);
+        free(m.ib);
+        free(body);
+        return 0;
+    }
+    static wa_query qr;
+    wa_query_init(&qr, grow);
+    if (pics || !strcmp(which, "langs")) {
+        char qt[WP_TITLE_MAX * 3], qfile[1024];
+        urlx_qenc(a.title, strlen(a.title), qt, sizeof(qt));
+        snprintf(url, sizeof(url),
+                 "https://%s.wikipedia.org/w/api.php?action=query&prop=pageimages|langlinks&piprop=thumbnail"
+                 "&pithumbsize=160&lllimit=max&llprop=langname&llinlanguagecode=%s&redirects=1&formatversion=2"
+                 "&format=json&titles=%s",
+                 lang, lang, qt);
+        snprintf(qfile, sizeof(qfile), "%s/wiki-%s-%s-query.json", dir, lang, safe);
+        if (curl_json(url, qfile)) {
+            size_t qraw = feed_file(qfile, &qr.j, &ok);
+            printf("query reply %zu bytes%s: picture %s, %d languages\n", qraw, ok ? "" : " (bad JSON)",
+                   qr.thumb[0] ? qr.thumb : "none", qr.nlangs);
+        }
+    }
+    size_t total = 0;
+    bool all = !strcmp(which, "all");
+    if (!strcmp(which, "langs")) {
+        wa_langs_page(a.title, qr.langs ? qr.langs : "", qr.langs_len, &c, &b);
+        snprintf(name, sizeof(name), "wiki-%s-%s-langs.html", lang, safe);
+        total += wiki_write(dir, name, &b);
+    } else {
+        int from = all ? 0 : atoi(which), to = all ? a.nsec : from;
+        for (int s = from; s <= to; s++) {
+            wp_buf_init(&b, body, bsize);
+            const char *t;
+            size_t n;
+            if (s == 0) {
+                wa_first_page(&a, &c, qr.thumb[0] ? qr.thumb : NULL, !pics, &m, &b);
+                snprintf(name, sizeof(name), "wiki-%s-%s.html", lang, safe);
+            } else if (s <= a.nsec && wa_section_text(&a, s, &t, &n)) {
+                wa_section_page(&a, s, t, n, &c, !pics, &m, &b);
+                snprintf(name, sizeof(name), "wiki-%s-%s-%d.html", lang, safe, s);
+            } else {
+                fprintf(stderr, "no section %d\n", s);
+                continue;
+            }
+            total += wiki_write(dir, name, &b);
+        }
+    }
+    printf("reply %zu bytes, pages %zu bytes in all\n", raw, total);
+    free(a.text);
+    free(a.sec);
+    free(qr.langs);
+    free(m.work);
+    free(m.ib);
+    free(body);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "pic")) {
         return picture(argc, argv);
+    }
+    if (argc > 1 && !strcmp(argv[1], "wikifeed")) {
+        return wikifeed(argc, argv);
+    }
+    if (argc > 1 && !strcmp(argv[1], "wiki")) {
+        return wiki(argc, argv);
     }
     if (argc < 4) {
         fprintf(stderr, "usage: %s PAGE.html URL OUTDIR [go|proxy] [charset] [page KB]\n", argv[0]);

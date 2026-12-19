@@ -388,6 +388,7 @@ static void settings_data(ui_view *v)
     v->proxy_pics = 1;
     v->proxy_picw = 160;
     v->proxy_page_kb = 30;
+    v->proxy_wiki = true;
 }
 
 // The list of groups.

@@ -10,7 +10,8 @@
 // comes back through Pollen, sized to the picture width when the page
 // gives its size; kinds Pollen can't convert (WebP, AVIF, SVG) show their
 // "[alt]" text instead. With pictures off, each is an "[alt]" link to the
-// picture. Other blocks such as div become line breaks. Links are resolved against the page and its
+// picture. Elements with a class or id on the caller's drop lists go too.
+// Other blocks such as div become line breaks. Links are resolved against the page and its
 // <base> and rewritten for the mode (urlx.h). Text comes out in
 // Windows-1252 (charset.h). The output is well formed: every tag it opens
 // it closes, which the page splitter relies on.
@@ -39,6 +40,10 @@ typedef struct {
     void *user;
     bool pictures;          // off: "[alt]" links
     int pic_width;          // widest picture sent (picscale.h's pic_fit)
+    // Elements with one of these classes or ids are dropped with what is
+    // in them. NULL-ended lists, or NULL for none.
+    const char *const *drop_class;
+    const char *const *drop_id;
 } hf_config;
 
 typedef struct {

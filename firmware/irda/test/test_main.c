@@ -36,6 +36,10 @@ int main(void)
     test_httpx();
     test_htmlfilter();
     test_pagesplit();
+    test_jsonx();
+    test_wikipage();
+    test_wikitext();
+    test_gunzip();
     test_picture();
     test_pairlist();
     printf("%d checks, %d failed\n", check_count, check_failures);

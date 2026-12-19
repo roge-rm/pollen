@@ -25,11 +25,12 @@ static sink s1, s2;
 
 // Filters html whole and a byte at a time; both must agree.
 static int pictures;    // picture width with pictures on, 0 for off
+static const char *const *drop_class, *const *drop_id;
 
 static const char *run(const char *html, urlx_mode mode, const char *url, cs_kind cs)
 {
     hf_config c = {.mode = mode, .url = url, .charset = cs, .out = out, .user = &s1, .pictures = pictures > 0,
-                   .pic_width = pictures};
+                   .pic_width = pictures, .drop_class = drop_class, .drop_id = drop_id};
     s1.len = 0;
     s1.buf[0] = 0;
     hf_init(f, &c);
@@ -213,6 +214,29 @@ static void test_tokenizer(void)
     free(html);
 }
 
+// Elements dropped by class or id, as for Wikipedia's Full version.
+static void test_drop_list(void)
+{
+    static const char *const classes[] = {"navbox", "reference", "mw-editsection", NULL};
+    static const char *const ids[] = {"toc", NULL};
+    PROXY("<div class=\"navbox\"><p>nav</p></div><p>a</p>", "<p>nav</p><p>a</p>");
+    drop_class = classes;
+    drop_id = ids;
+    PROXY("<div class=\"navbox\"><p>nav</p></div><p>a</p>", "<p>a</p>");
+    // One class among several, any spacing; a word only, not part of one.
+    PROXY("<div class=\"x  navbox\tnowrap\"><p>nav</p></div>b", "b");
+    PROXY("<p>a<sup class=reference id=cite_ref-1>[1]</sup> b</p>", "<p>a b</p>");
+    PROXY("<div class=\"navbox-styles\">kept</div><div class=\"Navbox\">kept too</div>", "kept<br>kept too");
+    // Nesting: the same element inside closes with it, the drop doesn't end early.
+    PROXY("<div class=navbox><div><div>x</div>y</div>z</div><p>after</p>", "<p>after</p>");
+    PROXY("<h2>T<span class=\"mw-editsection\"><span>[</span>edit<span>]</span></span></h2>",
+          "<h2>T</h2>");
+    PROXY("<div id=toc><ul><li>a</li></ul></div><p>b</p><div id=\"toc2\">c</div>", "<p>b</p>c");
+    // A void element with the class goes too.
+    PROXY("a<img class=\"reference\" src=x.png alt=pic>b", "ab");
+    drop_class = drop_id = NULL;
+}
+
 void test_htmlfilter(void)
 {
     f = malloc(sizeof(*f));
@@ -224,5 +248,6 @@ void test_htmlfilter(void)
     test_images();
     test_forms();
     test_tokenizer();
+    test_drop_list();
     free(f);
 }

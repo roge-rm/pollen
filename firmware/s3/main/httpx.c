@@ -397,3 +397,101 @@ size_t httpx_header_safe(const char *v, size_t vlen, char *out, size_t size)
     out[n] = 0;
     return n;
 }
+
+// Days from 1970-01-01 to a date in the proleptic Gregorian calendar.
+static int64_t days_from_civil(int64_t y, int m, int d)
+{
+    y -= m <= 2;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yoe = y - era * 400;
+    int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+int httpx_retry_after(const char *v, size_t vlen, int64_t now, int max)
+{
+    int secs = 60;
+    while (v && vlen && (*v == ' ' || *v == '\t')) {
+        v++;
+        vlen--;
+    }
+    while (v && vlen && (v[vlen - 1] == ' ' || v[vlen - 1] == '\t' || v[vlen - 1] == '\r')) {
+        vlen--;
+    }
+    if (v && vlen && isdigit((uint8_t)v[0])) {
+        int64_t x = 0;
+        size_t i = 0;
+        for (; i < vlen && isdigit((uint8_t)v[i]) && x < 1000000; i++) {
+            x = x * 10 + (v[i] - '0');
+        }
+        if (i == vlen || x >= 1000000) {
+            secs = x > 1000000 ? 1000000 : (int)x;
+        }
+    } else if (v && vlen && now >= 1577836800) {
+        // "Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT"
+        // or "Sun Nov  6 08:49:37 1994": the numbers and the month, in
+        // whatever order they come.
+        static const char months[] = "janfebmaraprmayjunjulaugsepoctnovdec";
+        int mon = -1, day = -1, hh = -1, mm = -1, ss = -1;
+        long year = -1;
+        size_t i = 0;
+        while (i < vlen) {
+            if (isalpha((uint8_t)v[i])) {
+                size_t k = i;
+                while (k < vlen && isalpha((uint8_t)v[k])) {
+                    k++;
+                }
+                // Months are three letters; weekdays may be longer.
+                for (int m = 0; k - i == 3 && mon < 0 && m < 12; m++) {
+                    if (!strncasecmp(v + i, months + m * 3, 3)) {
+                        mon = m;
+                    }
+                }
+                i = k;
+            } else if (isdigit((uint8_t)v[i])) {
+                long x = 0;
+                size_t k = i;
+                while (k < vlen && isdigit((uint8_t)v[k]) && x < 100000) {
+                    x = x * 10 + (v[k] - '0');
+                    k++;
+                }
+                if (k < vlen && v[k] == ':' && hh < 0) {
+                    // hh:mm:ss
+                    hh = (int)x;
+                    long y2 = 0, z = 0;
+                    size_t q = k + 1;
+                    while (q < vlen && isdigit((uint8_t)v[q])) {
+                        y2 = y2 * 10 + (v[q++] - '0');
+                    }
+                    if (q < vlen && v[q] == ':') {
+                        q++;
+                        while (q < vlen && isdigit((uint8_t)v[q])) {
+                            z = z * 10 + (v[q++] - '0');
+                        }
+                    }
+                    mm = (int)y2;
+                    ss = (int)z;
+                    k = q;
+                } else if (day < 0 && k - i <= 2) {
+                    day = (int)x;
+                } else if (year < 0) {
+                    year = x < 70 ? 2000 + x : x < 100 ? 1900 + x : x;
+                }
+                i = k;
+            } else {
+                i++;
+            }
+        }
+        if (mon >= 0 && day >= 1 && day <= 31 && year >= 1970 && hh >= 0 && hh < 24 && mm >= 0 && mm < 60 &&
+            ss >= 0 && ss < 61) {
+            int64_t t = days_from_civil(year, mon + 1, day) * 86400 + hh * 3600 + mm * 60 + ss;
+            int64_t d = t - now;
+            secs = d < 1 ? 1 : d > 1000000 ? 1000000 : (int)d;
+        }
+    }
+    if (secs < 1) {
+        secs = 1;
+    }
+    return secs > max ? max : secs;
+}

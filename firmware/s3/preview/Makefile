@@ -49,12 +49,20 @@ web: $(BUILD)/webpreview
 # Run it as
 #   build/proxytool PAGE.html URL $(PROXY_OUT)/NAME [go|proxy] [charset] [page KB] [pictures width]
 #   build/proxytool pic PICTURE OUT.gif [grey|colour] [width]
+#   build/proxytool wikifeed LANG [OUTDIR] [REPLY.json] [go|proxy]
+#   build/proxytool wiki LANG TITLE [SECTION|all|langs|fullN] [OUTDIR] [REPLY.json] [go|proxy] [pics]
+# wikifeed fetches today's Wikipedia feed with curl (or reads REPLY.json)
+# and writes the page Pollen makes from it to $(PROXY_OUT); wiki does the
+# same for an article's first page (SECTION 0), a section, all of them,
+# its languages list or section N's Full version. Both ask for gzip.
 # JPEGs need esp_jpeg in ../managed_components (idf.py fetches it).
 PROXY_OUT ?= /srv/downloads/temp/debug/pollen/proxy
 PROXY_SRCS = proxy.c $(MAIN)/htmlfilter.c $(MAIN)/charset.c $(MAIN)/urlx.c $(MAIN)/pagesplit.c \
-             $(MAIN)/picture.c $(MAIN)/picscale.c $(MAIN)/picdither.c $(MAIN)/gifenc.c $(MAIN)/gifdec.c
+             $(MAIN)/jsonx.c $(MAIN)/wikipage.c $(MAIN)/wikitext.c $(MAIN)/wikiart.c $(MAIN)/httpx.c \
+             $(MAIN)/gunzip.c $(MAIN)/picture.c $(MAIN)/picscale.c $(MAIN)/picdither.c $(MAIN)/gifenc.c $(MAIN)/gifdec.c
 PROXY_HDRS = $(MAIN)/htmlfilter.h $(MAIN)/charset.h $(MAIN)/urlx.h $(MAIN)/pagesplit.h \
-             $(MAIN)/picture.h $(MAIN)/picscale.h $(MAIN)/picdither.h $(MAIN)/gifenc.h $(MAIN)/gifdec.h
+             $(MAIN)/jsonx.h $(MAIN)/wikipage.h $(MAIN)/wikitext.h $(MAIN)/wikiart.h $(MAIN)/httpx.h \
+             $(MAIN)/gunzip.h $(MAIN)/picture.h $(MAIN)/picscale.h $(MAIN)/picdither.h $(MAIN)/gifenc.h $(MAIN)/gifdec.h
 PNGLE = ../components/pngle
 TJPGD = ../managed_components/espressif__esp_jpeg/tjpgd
 PIC_INC = -Ipic -I$(PNGLE) -I$(TJPGD)

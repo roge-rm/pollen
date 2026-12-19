@@ -8,6 +8,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// What the web proxy calls itself to sites. Wikimedia asks for a name and
+// a way to reach whoever runs it, and blocks names that pretend to be a
+// browser.
+#define HTTPX_USER_AGENT "Pollen/1.0 (https://github.com/roge-rm/pollen; web proxy for old browsers)"
+
 // The length of the head up to and with its blank line (CR LF or LF), or 0
 // if it hasn't all come yet.
 size_t httpx_head_len(const char *buf, size_t len);
@@ -72,5 +77,11 @@ bool httpx_form_to_utf8(const char *in, size_t len, char *out, size_t size);
 // Text for a header line from outside: printable ASCII only, '?' for the
 // rest, cut to fit. Returns the length.
 size_t httpx_header_safe(const char *v, size_t vlen, char *out, size_t size);
+
+// How long a 429 reply asks to wait, from its Retry-After value (NULL
+// if there was none): seconds, or an HTTP date taken against now (Unix
+// time; a clock before 2020 counts as not set). 60 when it is missing or
+// can't be read, 1 at least, max at most.
+int httpx_retry_after(const char *v, size_t vlen, int64_t now, int max);
 
 #endif

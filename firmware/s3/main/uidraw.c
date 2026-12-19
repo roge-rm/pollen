@@ -937,7 +937,7 @@ static void draw_files(const ui_view *v)
 
 static const int items_wifi[] = {SET_WIFI, SET_WEBPASS, SET_FORGET};
 static const int items_dialup[] = {SET_PHONE, SET_TLS, SET_PLAIN, SET_PROXY, SET_PROXY_PICS, SET_PROXY_PICW,
-                                   SET_PROXY_PAGE};
+                                   SET_PROXY_PAGE, SET_PROXY_WIKI};
 static const int items_files[] = {SET_INBOX, SET_SAVETO, SET_USBMODE, SET_FORMAT};
 static const int items_screen[] = {SET_CONTRAST, SET_SAVER, SET_SAVER_T, SET_TIMEOUT, SET_LED};
 static const int items_clock[] = {SET_TZ, SET_DATE};
@@ -1048,6 +1048,10 @@ static void setting_text(const ui_view *v, int item, const char **label, char *v
     case SET_PROXY_PAGE:
         *label = "Page size";
         snprintf(value, size, "%u KB", v->proxy_page_kb);
+        break;
+    case SET_PROXY_WIKI:
+        *label = "Wikipedia mode";
+        snprintf(value, size, "%s", v->proxy_wiki ? "on" : "off");
         break;
     case SET_SAVER:
         *label = "Screensaver";

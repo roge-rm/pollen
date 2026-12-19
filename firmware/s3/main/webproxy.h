@@ -20,6 +20,12 @@
 // pictures, and ones too big, become a blank GIF. Anything else that isn't
 // HTML streams through as it is.
 //
+// Wikipedia mode (wikipage.h): www.wikipedia.org gets Pollen's own
+// portal, a language's home and main page the day's feed, and its search
+// and Random links answers from the API, one API call at a time. Articles
+// opened are kept in a history of 50, saved to NVS `pollen`/`wiki_hist`
+// at most once a minute, with the last language in `wiki_lang`.
+//
 // Threading: a listener task and 2 workers, stacks in PSRAM, so up to 2
 // fetches at once and the rest wait in a queue. /go requests are handed
 // to the workers as async httpd requests. Off by default; the setting is
@@ -61,6 +67,13 @@ webproxy_pictures_mode webproxy_pictures(void);
 bool webproxy_set_pictures(webproxy_pictures_mode m);
 int webproxy_picture_width(void);
 bool webproxy_set_picture_width(int width);
+
+// Wikipedia mode (on by default): Wikipedia's addresses answered from its
+// APIs with Pollen's own small pages; off, Wikipedia is fetched and
+// filtered as any other site. Saved to NVS `pollen`/`proxy_wiki` from the
+// caller's task; false if that failed (the new value is still used).
+bool webproxy_wiki(void);
+bool webproxy_set_wiki(bool on);
 
 typedef struct {
     bool on;

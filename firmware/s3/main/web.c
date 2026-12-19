@@ -622,6 +622,10 @@ static esp_err_t status_page(httpd_req_t *req, const char *msg)
     for (int i = 0; i < 3; i++) {
         pf("<option value=\"%d\"%s>%d KB</option>", kbs[i], kbs[i] == page_kb ? " selected" : "", kbs[i]);
     }
+    bool wk = webproxy_wiki();
+    pf("</select><br>Wikipedia mode:<br><select name=\"wk\">");
+    pf("<option value=\"on\"%s>On</option>", wk ? " selected" : "");
+    pf("<option value=\"off\"%s>Off</option>", wk ? "" : " selected");
     pf("</select><br><input type=\"submit\" value=\"Save\"></form>");
     pf("<p><a href=\"/go\">Open a web page</a></p>");
     card_end();
@@ -712,14 +716,14 @@ static esp_err_t proxy_post_h(httpd_req_t *req)
     return status_page(req, on ? "Web proxy is on." : "Web proxy is off.");
 }
 
-// Pictures, picture width and page size, all from one form.
+// Pictures, picture width, page size and Wikipedia mode, all from one form.
 static esp_err_t proxy_set_h(httpd_req_t *req)
 {
     esp_err_t ret = ESP_OK;
     if (!changing_form(req, &ret)) {
         return ret;
     }
-    char p[8], w[4], k[4];
+    char p[8], w[4], k[4], wk[4];
     int pic = -1;
     if (web_form_get(mem->body, "p", p, sizeof(p))) {
         pic = !strcmp(p, "off") ? WEBPROXY_PICTURES_OFF : !strcmp(p, "grey") ? WEBPROXY_PICTURES_GREY
@@ -732,6 +736,9 @@ static esp_err_t proxy_set_h(httpd_req_t *req)
     bool ok = webproxy_set_pictures((webproxy_pictures_mode)pic);
     ok = webproxy_set_picture_width(atoi(w)) && ok;
     ok = webproxy_set_page_kb(atoi(k)) && ok;
+    if (web_form_get(mem->body, "wk", wk, sizeof(wk)) && (!strcmp(wk, "on") || !strcmp(wk, "off"))) {
+        ok = webproxy_set_wiki(!strcmp(wk, "on")) && ok;
+    }
     return status_page(req, ok ? "Web proxy settings saved." : "Couldn't save it.");
 }
 

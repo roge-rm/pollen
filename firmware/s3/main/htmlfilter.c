@@ -618,9 +618,37 @@ static bool link_attr(hf *f, const hf_attr *a, char *out, size_t size)
     return urlx_rewrite(abs, f->cfg.mode, out, size);
 }
 
+// Whether the attribute's value, a space separated list, has a word from list.
+static bool attr_word(const hf *f, const hf_attr *a, const char *const *list)
+{
+    if (!a || !a->value || !list) {
+        return false;
+    }
+    const char *v = f->tag + a->off;
+    size_t n = a->len;
+    for (size_t i = 0; i < n;) {
+        while (i < n && isspace((unsigned char)v[i])) {
+            i++;
+        }
+        size_t s = i;
+        while (i < n && !isspace((unsigned char)v[i])) {
+            i++;
+        }
+        for (const char *const *w = list; i > s && *w; w++) {
+            if (strlen(*w) == i - s && !memcmp(*w, v + s, i - s)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool hidden(hf *f)
 {
     if (attr(f, "hidden")) {
+        return true;
+    }
+    if (attr_word(f, attr(f, "class"), f->cfg.drop_class) || attr_word(f, attr(f, "id"), f->cfg.drop_id)) {
         return true;
     }
     const hf_attr *s = attr(f, "style");
