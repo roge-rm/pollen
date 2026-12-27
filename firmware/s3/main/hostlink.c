@@ -544,8 +544,10 @@ static void irhost_task(void *arg)
         hostlink_owner_t before = hostlink_owner();
         xSemaphoreTake(mux, portMAX_DELAY);
         if (open && !usb.open) {
+            // No flush here: a host may send HELLO in the same moment it
+            // raises DTR. Bytes from while the port was closed were already
+            // thrown away below, and the parser hunts for HELLO anyway.
             ESP_LOGI(TAG, "USB port opened");
-            tud_cdc_n_read_flush(CDC_PORT);
             irh_open(&usb, now);
         } else if (!open && usb.open) {
             ESP_LOGI(TAG, "USB port closed%s", irh_claimed(&usb) ? ", claim dropped" : "");

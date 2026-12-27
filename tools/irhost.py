@@ -41,7 +41,8 @@ class Link:
         self.s.write(data)
 
     def recv(self):
-        return self.s.read(4096)
+        # Whatever has arrived, or wait up to the timeout for the first byte.
+        return self.s.read(max(1, self.s.in_waiting))
 
     def send(self, mtype, payload=b""):
         self.write(struct.pack("<BBH", MAGIC, mtype, len(payload)) + payload)
