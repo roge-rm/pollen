@@ -1,0 +1,25 @@
+# CE sync start, replayed by test_sync.c (see palm-sync.hex for the lines).
+> B7 01 02 00 01 00
+< B7 81 10 00 01 00 1F 00 80 64 00 07 07 66 61 39 34 64 33 38
+# CLAIM CE sync, CLAIMED with data_window 4096.
+> B7 02 02 00 03 00
+< B7 82 05 00 03 00 10 00 00
+= connect
+# The PDA sends CLIENT: LINK_UP (CE), LINE, then DATA with CLIENT. Pollen
+# doesn't answer it.
+= pda 43 4C 49 45 4E 54
+< B7 A2 0B 00 02 A4 A3 A2 A1 02 82 20 02 54 58
+< B7 A4 05 00 07 00 00 00 00
+< B7 A0 06 00 43 4C 49 45 4E 54
+= pda_got
+# The host answers CLIENTSERVER, and CREDIT gives the 12 bytes back.
+> B7 20 0C 00 43 4C 49 45 4E 54 53 45 52 56 45 52
+< B7 A1 04 00 0C 00 00 00
+= pda_got 43 4C 49 45 4E 54 53 45 52 56 45 52
+# PPP from the PDA goes to the host.
+= pda 7E FF 7D 23 C0 21 7D 21 7D 21
+< B7 A0 0A 00 7E FF 7D 23 C0 21 7D 21 7D 21
+# RELEASE mid-link: LINK_DOWN 2 then RELEASED 0, and Pollen closes IrCOMM.
+> B7 03 00 00
+< B7 A3 01 00 02
+< B7 84 01 00 00

@@ -252,6 +252,33 @@ static void sc_home_beaming(ui_view *v)
     beam_state(v);
 }
 
+// A computer has claimed the IR (docs/ir-host.md).
+static void sc_home_irhost(ui_view *v)
+{
+    base(v, SCR_STATUS);
+    v->ir_host = true;
+    v->usb_host = true;
+    v->usb_host_has = true;
+}
+
+// A PDA syncing with the computer.
+static void sc_home_sync(ui_view *v)
+{
+    sc_home_irhost(v);
+    v->us.linked = true;
+    v->us.baud = 115200;
+    v->us.syncing = true;
+    snprintf(v->us.peer, sizeof(v->us.peer), "Jo's Palm");
+}
+
+// A computer has the IR in raw mode.
+static void sc_home_raw(ui_view *v)
+{
+    sc_home_irhost(v);
+    v->ir_raw = true;
+    v->us.baud = 115200;
+}
+
 static void sc_receiving(ui_view *v)
 {
     base(v, SCR_STATUS);
@@ -415,6 +442,26 @@ static void group(ui_view *v, int g, int sel)
 static void sc_settings_wifi(ui_view *v)
 {
     group(v, SG_WIFI, 0);
+}
+
+// IR host on Wi-Fi on, with its key.
+static void sc_settings_irhost(ui_view *v)
+{
+    group(v, SG_WIFI, 3);
+    v->irhost_on = true;
+    snprintf(v->ir_key, sizeof(v->ir_key), "K7QW3RMX");
+}
+
+// A made-up key and fingerprint.
+static void sc_ir_key(ui_view *v)
+{
+    base(v, SCR_IR_KEY);
+    snprintf(v->ir_key, sizeof(v->ir_key), "K7QW3RMX");
+    static const char *fp[4] = {"0A1B 2C3D 4E5F 7081", "92A3 B4C5 D6E7 F809", "1A2B 3C4D 5E6F 8091",
+                                "A2B3 C4D5 E6F7 0819"};
+    for (int i = 0; i < 4; i++) {
+        snprintf(v->ir_fp[i], sizeof(v->ir_fp[i]), "%s", fp[i]);
+    }
 }
 
 static void sc_settings_dialup(ui_view *v)
@@ -924,6 +971,9 @@ static const scenario scenarios[] = {
     { "home-network-qr", sc_qr_full, NULL },
     { "home-storage", sc_home_drive, NULL },
     { "home-beaming", sc_home_beaming, NULL },
+    { "home-irhost", sc_home_irhost, NULL },
+    { "home-sync", sc_home_sync, NULL },
+    { "home-raw", sc_home_raw, NULL },
     { "home-receiving", sc_receiving, NULL },
     { "home-call-ppp", sc_call, NULL },
     { "home-call-bbs", sc_bbs, NULL },
@@ -937,6 +987,8 @@ static const scenario scenarios[] = {
     { "inbox", sc_inbox, NULL },
     { "settings", sc_settings, NULL },
     { "settings-wifi", sc_settings_wifi, NULL },
+    { "settings-irhost", sc_settings_irhost, NULL },
+    { "ir-key", sc_ir_key, NULL },
     { "settings-dialup", sc_settings_dialup, NULL },
     { "settings-proxy", sc_settings_proxy, NULL },
     { "settings-files", sc_settings_files, NULL },

@@ -1,0 +1,18 @@
+# IR host protocol on Wi-Fi, inside TLS, replayed by test_irkey.c.
+# > host to Pollen, < Pollen to host, = key KEY sets Pollen's IR key, = connect starts a new TLS connection.
+# CAPS here has firmware version fa94d38.
+= key K7QW3RMX
+= connect
+# KEY K7QW3RMX, KEY_OK, then HELLO and CAPS as over USB.
+> B7 05 09 00 08 4B 37 51 57 33 52 4D 58
+< B7 86 00 00
+> B7 01 02 00 01 00
+< B7 81 10 00 01 00 1F 00 80 64 00 07 07 66 61 39 34 64 33 38
+= connect
+# A wrong key (K7QW3RMA): ERR 1 (bad message) about type 05, then Pollen closes.
+> B7 05 09 00 08 4B 37 51 57 33 52 4D 41
+< B7 FE 0C 00 01 05 09 77 72 6F 6E 67 20 6B 65 79
+= connect
+# HELLO before KEY: ERR 1 about type 01, then Pollen closes.
+> B7 01 02 00 01 00
+< B7 FE 0C 00 01 01 09 4B 45 59 20 66 69 72 73 74

@@ -42,6 +42,8 @@ typedef struct {
 
     // A call on the dial-up line, from CONNECT (or the direct link) to hang up.
     bool call_active;
+    // An IrCOMM connection the computer has (docs/ir-host.md sync mode).
+    bool syncing;
 
     // A Put coming in.
     bool receiving;
@@ -93,6 +95,7 @@ void uis_beam_done(bool ok, const char *result);
 // screen's own (id not 0) are kept.
 void uis_beam_refused(uint32_t id, const char *result);
 void uis_call(bool active);
+void uis_sync(bool active);
 // total is the Put's Length, 0 if it gave none.
 void uis_receive_begin(const char *name, uint32_t total);
 void uis_receive_bytes(uint32_t n);

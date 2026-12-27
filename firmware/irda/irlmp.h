@@ -125,6 +125,9 @@ bool irlmp_data_request(irlmp *m, uint8_t lsap, const uint8_t *pre, size_t pre_n
 void irlmp_disconnect_request(irlmp *m, uint8_t lsap, uint8_t reason);
 
 bool irlmp_connected(const irlmp *m, uint8_t lsap);
+// Some LSAP other than IAS's is connected or connecting: a service such as
+// IrCOMM or OBEX uses the link.
+bool irlmp_in_use(const irlmp *m);
 // Most user data bytes in one PDU on this link, 0 with no link.
 size_t irlmp_max_data(const irlmp *m);
 // Data PDUs that can be queued now.

@@ -48,6 +48,8 @@ typedef struct ircomm_port_ops {
     void (*guest_lines)(void *user, bool dtr, bool rts);
     // CTS, DSR, RI and CD now.
     uint8_t (*lines)(void *user);
+    // Optional. The PDA set its data rate, in bit/s.
+    void (*guest_rate)(void *user, uint32_t rate);
 } ircomm_port_ops;
 
 typedef struct ircomm {
@@ -61,9 +63,15 @@ typedef struct ircomm {
     uint8_t service_type;
     bool dtr, rts;
     uint8_t lines;
-    // Control parameters for the next SDU: at most one DCE line settings.
-    uint8_t pending[3];
-    uint8_t pending_len;
+    // The data rate the PDA set, 0 until it does.
+    uint32_t rate;
+    // Control parameters for the next SDU: DCE line settings and a data rate.
+    bool lines_due, rate_due;
+    uint8_t lines_value;
+    uint32_t rate_value;
+    // Why the last connection closed: an IrLMP reason, IRLMP_LAP_DISCONNECT
+    // when the link went, IRLMP_USER_REQUEST for ircomm_close.
+    uint8_t close_reason;
     uint32_t from_guest, to_guest;
     // The PDA is asked to stop sending (ircomm_hold).
     bool held;
@@ -75,6 +83,12 @@ typedef struct ircomm {
 // control of its own, so IrLAP answers RNR and nothing more comes; the whole
 // link waits, which is fine while a call has it.
 void ircomm_hold(ircomm *c, bool hold);
+// Sends a data rate parameter to the PDA with the next SDU. Cooked only, as
+// 3-wire raw has no control channel.
+void ircomm_set_rate(ircomm *c, uint32_t rate);
+// Closes the connection from our end: queued SDUs go first, then the
+// disconnect. The port's closed follows at once.
+void ircomm_close(ircomm *c);
 // Binds Tiny TP on cooked_lsap and, unless raw_lsap is 0, 3-wire raw on
 // raw_lsap, and adds them to IAS. Returns false if an LSAP or IAS is full.
 bool ircomm_init(ircomm *c, irlmp *lmp, ias_server *ias, uint8_t cooked_lsap, uint8_t raw_lsap,

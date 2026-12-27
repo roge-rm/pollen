@@ -251,8 +251,11 @@ static void status_icons(const ui_view *v, int x, int max)
     } else {
         it[n++] = (bar_icon){icon_wifi[ui_signal_bars(v->wifi_rssi)], false, 5, false};
     }
-    // IR: dim when idle, solid when linked, waves while data moves.
-    if (v->ir_moving) {
+    // IR: dim when idle, solid when linked, waves while data moves, with a
+    // computer when a host has claimed it.
+    if (v->ir_host) {
+        it[n++] = (bar_icon){&icon_ir_host, false, 6, false};
+    } else if (v->ir_moving) {
         it[n++] = (bar_icon){icon_ir_wave[v->ms / 250 % 3], false, 6, true};
     } else if (us->linked) {
         it[n++] = (bar_icon){&icon_ir, false, 4, false};
@@ -654,6 +657,31 @@ static void draw_call(const ui_view *v)
     }
 }
 
+// A PDA syncing with the computer through Pollen.
+static void draw_sync(const ui_view *v)
+{
+    const uistate *us = &v->us;
+    int y = mid_y(37) + 1;
+    int x = M + icon_ir_host.w + 3;
+    text_icon(M, y, &icon_ir_host);
+    text_slide(x, y, GFX_W - M - x, us->peer[0] ? us->peer : "PDA", GFX_ON, v->slide_ms);
+    draw_bar_busy(M, y + 15, GFX_W - 2 * M, 9, v->ms);
+    gfx_text_centre_in(0, y + 28, GFX_W, SF, "Syncing with computer", GFX_ON);
+}
+
+// A computer has the IR in raw mode: Pollen's own IrDA is stopped.
+static void draw_raw(const ui_view *v)
+{
+    char s[24];
+    int y = mid_y(37) + 1;
+    int x = M + icon_ir_host.w + 3;
+    text_icon(M, y, &icon_ir_host);
+    gfx_text(x, y, SF, "Computer has IR", GFX_ON);
+    snprintf(s, sizeof(s), "Raw, %lu bps", (unsigned long)v->us.baud);
+    gfx_text_centre_in(0, y + 16, GFX_W, HF, s, GFX_ON);
+    gfx_text_centre_in(0, y + 28, GFX_W, SF, "Beam and dial-up off", GFX_ON);
+}
+
 // The clock with the day and date beside it, centred, and the Wi-Fi under.
 static void draw_idle(const ui_view *v)
 {
@@ -882,6 +910,10 @@ static void draw_status(const ui_view *v)
             draw_transfer(v, true);
         } else if (us->receiving) {
             draw_transfer(v, false);
+        } else if (v->ir_raw) {
+            draw_raw(v);
+        } else if (us->syncing) {
+            draw_sync(v);
         } else if (us->call_active) {
             draw_call(v);
         } else {
@@ -935,7 +967,7 @@ static void draw_files(const ui_view *v)
     scroll_bar(list);
 }
 
-static const int items_wifi[] = {SET_WIFI, SET_WEBPASS, SET_FORGET};
+static const int items_wifi[] = {SET_WIFI, SET_WEBPASS, SET_IRHOST, SET_IRKEY, SET_FORGET};
 static const int items_dialup[] = {SET_PHONE, SET_TLS, SET_PLAIN, SET_PROXY, SET_PROXY_PICS, SET_PROXY_PICW,
                                    SET_PROXY_PAGE, SET_PROXY_WIKI};
 static const int items_files[] = {SET_INBOX, SET_SAVETO, SET_USBMODE, SET_FORMAT};
@@ -1024,6 +1056,14 @@ static void setting_text(const ui_view *v, int item, const char **label, char *v
         break;
     case SET_PHONE:
         *label = "Phone book";
+        break;
+    case SET_IRHOST:
+        *label = "IR host on Wi-Fi";
+        snprintf(value, size, "%s", v->irhost_on ? "on" : "off");
+        break;
+    case SET_IRKEY:
+        *label = "IR key";
+        snprintf(value, size, "%s", v->irhost_making ? "making" : v->ir_key[0] ? v->ir_key : "none");
         break;
     case SET_TLS:
         *label = "TLS offload";
@@ -1181,6 +1221,19 @@ static void draw_pair_key(const ui_view *v)
         gfx_text_centre_in(0, y + i * (f->height + gap), GFX_W, f, v->pair_key[i], GFX_ON);
     }
     text_centre(M, y + 2 * (f->height + gap) + 1, GFX_W - 2 * M, "Shown once", 0);
+}
+
+// The IR key in the title, the certificate's fingerprint below.
+static void draw_ir_key(const ui_view *v)
+{
+    char title[24];
+    snprintf(title, sizeof(title), "IR key %s", v->ir_key);
+    dialogue_header(NULL, title, NULL);
+    bottom_bar(NULL, NULL, NULL, "SHA-256", "press: Done");
+    int y = mid_y(4 * ROW_H - 2);
+    for (int i = 0; i < 4; i++) {
+        gfx_text_centre_in(0, y + i * ROW_H, GFX_W, SF, v->ir_fp[i], GFX_ON);
+    }
 }
 
 static void draw_info(const ui_view *v)
@@ -1458,6 +1511,7 @@ static void draw_confirm(const ui_view *v)
         [ACT_DISCARD_TEXT] = {"Throw it away?", "What you typed goes."},
         [ACT_USB_MODE] = {"Restart now?", ""},
         [ACT_FORGET_DEVICE] = {"Remove device?", ""},
+        [ACT_TAKE_BACK] = {"Take the IR back?", "The computer loses it."},
     };
     // The last format confirm takes the encoder press only.
     bool press_only = v->confirm_act == ACT_FORMAT_SURE;
@@ -1700,6 +1754,7 @@ bool uidraw(const ui_view *v)
     case SCR_DRIVE_FILE: draw_drive_file(v); break;
     case SCR_DEVICES: draw_devices(v); break;
     case SCR_PAIR_KEY: draw_pair_key(v); break;
+    case SCR_IR_KEY: draw_ir_key(v); break;
     }
     if (v->note_on) {
         draw_note(v);

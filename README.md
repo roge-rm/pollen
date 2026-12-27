@@ -38,6 +38,7 @@ The screens on this page are drawn on a computer by the same code the device use
 | [Get online](docs/internet.md) | Wi-Fi, clock, dialling up from the PDA and calling a BBS |
 | [Web proxy and settings pages](docs/web.md) | Browsing today's web and Wikipedia from the PDA, and Pollen's own web pages |
 | [TLS offload](docs/tls-offload.md) | The request protocol for PDA apps and pairing for the secure IR link |
+| [IR host protocol](docs/ir-host.md) | How a computer uses Pollen's IR port over USB, for syncing a PDA with Frondly or an emulated PDA in Frond |
 | [Console commands](docs/console.md) | Every command on the serial console |
 
 ## Status

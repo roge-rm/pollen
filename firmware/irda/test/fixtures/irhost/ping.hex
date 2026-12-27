@@ -1,0 +1,7 @@
+# > host to Pollen, < Pollen to host, = time US or = busy 0|1 for the test.
+> B7 01 02 00 01 00
+< B7 81 10 00 01 00 1F 00 80 64 00 07 07 66 61 39 34 64 33 38
+# PING with cookie 0x12345678 at 1234567 us, and PONG with Pollen's time.
+= time 1234567
+> B7 04 04 00 78 56 34 12
+< B7 85 0C 00 78 56 34 12 87 D6 12 00 00 00 00 00

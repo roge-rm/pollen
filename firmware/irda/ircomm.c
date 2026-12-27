@@ -6,6 +6,7 @@
 // Control parameters (IrCOMM section 4.5).
 #define PI_SERVICE_TYPE 0x00
 #define PI_PORT_TYPE    0x01
+#define PI_DATA_RATE    0x10
 #define PI_DTE_LINES    0x20
 #define PI_DCE_LINES    0x21
 #define PI_POLL         0x22
@@ -21,14 +22,33 @@
 // PDA last heard.
 static void queue_lines(ircomm *c, uint8_t value)
 {
-    if (c->pending_len == 3) {
-        c->pending[2] = (uint8_t)((value & 0xf0) | ((c->pending[2] | value) & 0x0f));
+    if (c->lines_due) {
+        c->lines_value = (uint8_t)((value & 0xf0) | ((c->lines_value | value) & 0x0f));
     } else {
-        c->pending[0] = PI_DCE_LINES;
-        c->pending[1] = 1;
-        c->pending[2] = value;
-        c->pending_len = 3;
+        c->lines_value = value;
+        c->lines_due = true;
     }
+}
+
+// The waiting control parameters, at most 9 bytes. The data rate is a
+// big-endian u32, as all IrCOMM values.
+static size_t pending(const ircomm *c, uint8_t *out)
+{
+    size_t n = 0;
+    if (c->lines_due) {
+        out[n++] = PI_DCE_LINES;
+        out[n++] = 1;
+        out[n++] = c->lines_value;
+    }
+    if (c->rate_due) {
+        out[n++] = PI_DATA_RATE;
+        out[n++] = 4;
+        out[n++] = (uint8_t)(c->rate_value >> 24);
+        out[n++] = (uint8_t)(c->rate_value >> 16);
+        out[n++] = (uint8_t)(c->rate_value >> 8);
+        out[n++] = (uint8_t)c->rate_value;
+    }
+    return n;
 }
 
 static void open_port(ircomm *c, ircomm_mode next)
@@ -39,7 +59,9 @@ static void open_port(ircomm *c, ircomm_mode next)
     c->mode = next;
     c->service_type = next == IRCOMM_RAW ? IRCOMM_3WIRE_RAW : 0;
     c->dtr = c->rts = true;
-    c->pending_len = 0;
+    c->rate = 0;
+    c->lines_due = c->rate_due = false;
+    c->close_reason = 0;
     c->port->opened(c->user);
     if (c->port->guest_lines) {
         c->port->guest_lines(c->user, c->dtr, c->rts);
@@ -66,6 +88,11 @@ static void parameters(ircomm *c, const uint8_t *data, size_t n)
             c->rts = pv[0] & DTE_RTS;
             if (c->port->guest_lines) {
                 c->port->guest_lines(c->user, c->dtr, c->rts);
+            }
+        } else if (pi == PI_DATA_RATE && pl == 4) {
+            c->rate = (uint32_t)pv[0] << 24 | (uint32_t)pv[1] << 16 | (uint32_t)pv[2] << 8 | pv[3];
+            if (c->port->guest_rate) {
+                c->port->guest_rate(c->user, c->rate);
             }
         } else if (pi == PI_POLL) {
             c->lines = c->port->lines(c->user);
@@ -112,9 +139,9 @@ static void tp_data(void *user, const uint8_t *sdu, size_t n)
 static void tp_disconnect(void *user, uint8_t reason)
 {
     ircomm *c = user;
-    (void)reason;
     if (c->mode == IRCOMM_COOKED) {
         c->mode = IRCOMM_CLOSED;
+        c->close_reason = reason;
         c->port->closed(c->user);
     }
 }
@@ -144,16 +171,18 @@ static void tp_pump(void *user)
         if (limit == 0 || limit + 2 > tinytp_tx_free(t)) {
             break;
         }
-        size_t clen = c->pending_len < limit ? c->pending_len : 0;
+        uint8_t params[9];
+        size_t plen = pending(c, params);
+        size_t clen = plen < limit ? plen : 0;
         size_t room = limit - 1 - clen;
         c->sdu[0] = (uint8_t)clen;
-        memcpy(c->sdu + 1, c->pending, clen);
+        memcpy(c->sdu + 1, params, clen);
         size_t got = room ? c->port->to_guest(c->user, c->sdu + 1 + clen, room) : 0;
         if (!got && !clen) {
             break;
         }
         if (clen) {
-            c->pending_len = 0;
+            c->lines_due = c->rate_due = false;
         }
         c->to_guest += (uint32_t)got;
         tinytp_send(t, c->sdu, 1 + clen + got);
@@ -196,9 +225,9 @@ static void raw_data(void *user, const uint8_t *data, size_t n)
 static void raw_disconnect(void *user, uint8_t reason)
 {
     ircomm *c = user;
-    (void)reason;
     if (c->mode == IRCOMM_RAW) {
         c->mode = IRCOMM_CLOSED;
+        c->close_reason = reason;
         c->port->closed(c->user);
     }
 }
@@ -242,6 +271,28 @@ void ircomm_hold(ircomm *c, bool hold)
         // Set for raw, and always cleared, whatever the mode is by now.
         irlap_set_local_busy(c->lmp->lap, hold && c->mode == IRCOMM_RAW);
     }
+}
+
+void ircomm_set_rate(ircomm *c, uint32_t rate)
+{
+    if (c->mode == IRCOMM_COOKED) {
+        c->rate_value = rate;
+        c->rate_due = true;
+    }
+}
+
+void ircomm_close(ircomm *c)
+{
+    if (c->mode == IRCOMM_COOKED) {
+        tinytp_disconnect_request(&c->tp, IRLMP_USER_REQUEST);
+    } else if (c->mode == IRCOMM_RAW) {
+        irlmp_disconnect_request(c->lmp, c->raw_lsap, IRLMP_USER_REQUEST);
+    } else {
+        return;
+    }
+    c->mode = IRCOMM_CLOSED;
+    c->close_reason = IRLMP_USER_REQUEST;
+    c->port->closed(c->user);
 }
 
 bool ircomm_init(ircomm *c, irlmp *lmp, ias_server *ias, uint8_t cooked_lsap, uint8_t raw_lsap,

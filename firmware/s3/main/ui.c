@@ -51,6 +51,8 @@
 #include "wifi.h"
 #include "usbfiles.h"
 #include "usbhost.h"
+#include "hostlink.h"
+#include "irtcp.h"
 
 static const char *TAG = "ui";
 
@@ -101,6 +103,7 @@ static uint32_t slide_key = 1;    // ...screen, page, highlight and beam name, t
 static uint32_t beam_my_id;       // our send's id, from control_send
 static uint32_t cancel_starts;    // beam_starts when the cancel confirm opened
 static uint32_t cancel_id;        // ...and that send's id
+static uint16_t cancel_gen;       // the host claim the take-back confirm is about
 static uint32_t recv_seen;        // recv_seq the inbox list has
 static char beam_file[FILE_NAME_MAX];
 static uistate us;                // copy of the IrDA state, each pass
@@ -472,6 +475,33 @@ static void start_pair(void)
     pairlist_key_lines(key, pair_lines[0], pair_lines[1]);
     pairlist_wipe(key, sizeof(key));
     scr = SCR_PAIR_KEY;
+}
+
+// --- IR host on Wi-Fi ---
+
+_Static_assert(sizeof(((ui_view *)0)->ir_fp[0]) == IRK_FP_LINE, "fingerprint line");
+_Static_assert(sizeof(((ui_view *)0)->ir_key) == IRK_KEY_LEN + 1, "IR key");
+
+static void fill_irhost(ui_view *v)
+{
+    irtcp_state st;
+    irtcp_status(&st);
+    v->irhost_on = st.on;
+    v->irhost_making = st.making;
+    irtcp_key(v->ir_key);
+}
+
+static void open_ir_key(void)
+{
+    irtcp_state st;
+    irtcp_status(&st);
+    if (st.making) {
+        message("Making the key,", "try again soon", SCR_SETTINGS);
+    } else if (!st.ready) {
+        message("Turn on IR host", "on Wi-Fi first", SCR_SETTINGS);
+    } else {
+        scr = SCR_IR_KEY;
+    }
 }
 
 static void leave_pair_key(void)
@@ -1086,6 +1116,9 @@ static void fill_status(ui_view *v)
     // Data on the move: a beam either way, or call bytes in the last second.
     v->ir_moving = us.beaming ? us.beam_stage == BEAM_SENDING
                    : us.receiving || (us.call_active && ui_hist_get(&hist, 0) > 0);
+    hostlink_owner_t ho = hostlink_owner();
+    v->ir_host = ho.holder != IRH_HOLDER_NONE;
+    v->ir_raw = v->ir_host && ho.mode == IRH_MODE_RAW;
     v->page = page;
     v->qr_full = qr_full;
 }
@@ -1166,6 +1199,7 @@ static bool draw_view(void)
         v->proxy_picw = (uint16_t)webproxy_picture_width();
         v->proxy_page_kb = (uint8_t)webproxy_page_kb();
         v->proxy_wiki = webproxy_wiki();
+        fill_irhost(v);
         v->ndev = pair_count();
         v->set_group = set_group;
         break;
@@ -1176,6 +1210,10 @@ static bool draw_view(void)
     case SCR_PAIR_KEY:
         snprintf(v->pair_id, sizeof(v->pair_id), "%s", pair_id);
         memcpy(v->pair_key, pair_lines, sizeof(v->pair_key));
+        break;
+    case SCR_IR_KEY:
+        fill_irhost(v);
+        irtcp_fingerprint_lines(v->ir_fp);
         break;
     case SCR_INFO:
         fill_info(v);
@@ -1245,6 +1283,9 @@ static void do_confirmed(void)
         break;
     case ACT_HANG_UP:
         control_hang_up();
+        break;
+    case ACT_TAKE_BACK:
+        hostlink_take_back(cancel_gen);
         break;
     case ACT_FORGET_DEVICE: {
         pair_result r = pair_forget(confirm_name);
@@ -1405,6 +1446,14 @@ static void press_setting(void)
     case SET_WEBPASS:
         open_web_entry();
         break;
+    case SET_IRHOST:
+        if (!irtcp_set(!irtcp_on())) {
+            message("Couldn't save it", "", SCR_SETTINGS);
+        }
+        break;
+    case SET_IRKEY:
+        open_ir_key();
+        break;
     }
 }
 
@@ -1416,6 +1465,9 @@ static void press_cancel(void)
         confirm(ACT_CANCEL_BEAM, scr);
     } else if (us.call_active) {
         confirm(ACT_HANG_UP, scr);
+    } else if (hostlink_host_owns_ir()) {
+        cancel_gen = hostlink_owner().gen;
+        confirm(ACT_TAKE_BACK, scr);
     } else {
         message("Nothing to cancel", "", scr);
     }
@@ -1456,6 +1508,12 @@ static void on_input(const input_event *ev)
     if (scr == SCR_PAIR_KEY) {
         if (press || btn >= 0) {
             leave_pair_key();
+        }
+        return;
+    }
+    if (scr == SCR_IR_KEY) {
+        if (press || btn >= 0) {
+            back_to_setting(SET_IRKEY);
         }
         return;
     }

@@ -57,7 +57,7 @@ Wi-Fi can't use the pages until a web password is set, 4 to 64 characters. Set i
 
 | Page | What's on it |
 | --- | --- |
-| Status | Time, Wi-Fi, the call, the IR link, who has the drive, free space and the last thing that happened. TLS offload, Unsecured TLS1, the web proxy settings with a link to `/go` and the paired devices are here too |
+| Status | Time, Wi-Fi, the call, the IR link, who has the drive, free space and the last thing that happened. TLS offload, Unsecured TLS1, the web proxy settings with a link to `/go`, IR host on Wi-Fi (with its address, IR key and certificate fingerprint, and New IR key, only from Wi-Fi) and the paired devices are here too |
 | Wi-Fi | Scan, pick a network or type one, and join. As on the screen, a new network is only saved once it works. Reload the page to see how it went. Forget the saved one |
 | Time | Type a POSIX TZ string or pick a common one |
 | Phone | The phone book. Add, replace or delete an entry, and set strict on or off |

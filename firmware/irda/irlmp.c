@@ -201,6 +201,17 @@ bool irlmp_connected(const irlmp *m, uint8_t lsap)
     return p && p->state == IRLMP_LSAP_CONNECTED;
 }
 
+bool irlmp_in_use(const irlmp *m)
+{
+    for (int i = 0; i < IRLMP_MAX_LSAPS; i++) {
+        const irlmp_lsap *p = &m->lsaps[i];
+        if (p->bound && p->lsap != IRLMP_IAS_LSAP && p->state != IRLMP_LSAP_IDLE) {
+            return true;
+        }
+    }
+    return false;
+}
+
 size_t irlmp_max_data(const irlmp *m)
 {
     size_t lap = irlap_max_data(m->lap);

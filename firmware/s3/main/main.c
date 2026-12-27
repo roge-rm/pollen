@@ -31,6 +31,7 @@
 #include "tlsreq.h"
 #include "driver/uart.h"
 #include "driver/uart_vfs.h"
+#include "hal/uart_ll.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_random.h"
@@ -62,6 +63,9 @@
 #include "web.h"
 #include "webform.h"
 #include "usbhost.h"
+#include "hostlink.h"
+#include "irtcp.h"
+#include "rawlink.h"
 
 #define PIN_IR_TX  4   // to the Click's RX (MCP2122 TX input)
 #define PIN_IR_RX  5   // from the Click's TX (MCP2122 RX output)
@@ -226,6 +230,14 @@ static void log_task(void *arg)
                 break;
             case DIALUP_EV_DATA:
                 ESP_LOGI(TAG, "line: BBS call");
+                break;
+            case DIALUP_EV_SYNC:
+                ESP_LOGI(TAG, "IrCOMM to the computer, %s sync", e.text);
+                break;
+            case DIALUP_EV_SYNC_END:
+                ESP_LOGI(TAG, "IrCOMM to the computer ended (%s)",
+                         e.v2 == DIALUP_SYNC_CLOSED ? "PDA closed it"
+                         : e.v2 == DIALUP_SYNC_LOST ? "link lost" : "released");
                 break;
             }
             break;
@@ -459,6 +471,7 @@ static void on_disconnect(void *user, irlap_reason reason)
     log_ev e = {.kind = EV_DISCONNECT, .v1 = reason};
     post(&e);
     uis_link_down();
+    dialup_lap_down(&dial, reason == IRLAP_REASON_REMOTE);
     irlmp_link_down(&lmp);
     beam_link_down(&bm, reason);
 }
@@ -468,6 +481,7 @@ static void on_reset(void *user)
 {
     log_ev e = {.kind = EV_DISCONNECT, .v1 = 5};
     post(&e);
+    dialup_lap_down(&dial, false);
     irlmp_link_down(&lmp);
     irlmp_link_up(&lmp);
 }
@@ -542,6 +556,88 @@ static void dial_event(void *user, dialup_event ev, int code, const char *text)
         uis_event("BBS call up");
     } else if (ev == DIALUP_EV_HANGUP) {
         uis_event("Call ended");
+    } else if (ev == DIALUP_EV_SYNC) {
+        uis_wake();
+        uis_sync(true);
+        uis_event("%s sync with computer", text);
+    } else if (ev == DIALUP_EV_SYNC_END) {
+        uis_sync(false);
+        uis_event("Sync ended");
+    }
+}
+
+// --- Sync claims: an IrCOMM connection the computer has (docs/ir-host.md).
+// Bytes and events go through hostlink's rings and queue; nothing blocks. ---
+
+static void dial_sync_start(void *user, dialup_sync kind)
+{
+    const irlap_device *dev = last_seen.addr == ir.peer ? &last_seen : NULL;
+    hostlink_sync_up(kind == DIALUP_SYNC_PALM ? IRH_KIND_PALM : IRH_KIND_CE, ir.peer,
+                     dev ? dev->hints : NULL, dev ? dev->hint_len : 0, dev ? dev->nickname : "");
+}
+
+static void dial_sync_rx(void *user, const uint8_t *data, size_t n)
+{
+    hostlink_sync_rx(data, n);
+}
+
+static void dial_sync_stop(void *user, int reason)
+{
+    hostlink_sync_down((uint8_t)reason);
+}
+
+static bool dial_sync_full(void *user)
+{
+    return hostlink_sync_full();
+}
+
+static void dial_sync_lines(void *user, bool dtr, bool rts, uint32_t rate)
+{
+    hostlink_sync_line(irh_line_from_pda(dtr, rts), rate);
+}
+
+// A released claim closed IrCOMM; the link goes too after this long, unless
+// some service (a new IrCOMM at the modem's AT stage, OBEX) uses it by then.
+#define SYNC_LAP_DROP_MS 500
+static bool sync_lap_drop;
+static int64_t sync_lap_drop_at;
+
+// Each turn of the irda task: the claim to dialup, the host's LINE and
+// DATA to the PDA. Host DATA with no sync connection is thrown away.
+static void sync_turn(bool call)
+{
+    hostlink_owner_t ho = hostlink_owner();
+    dialup_sync claim = DIALUP_SYNC_NONE;
+    if (ho.holder && ho.mode == IRH_MODE_PALM) {
+        claim = DIALUP_SYNC_PALM;
+    } else if (ho.holder && ho.mode == IRH_MODE_CE) {
+        claim = DIALUP_SYNC_CE;
+    }
+    if (dialup_set_sync(&dial, claim, ho.gen)) {
+        sync_lap_drop = true;
+        sync_lap_drop_at = esp_timer_get_time() + SYNC_LAP_DROP_MS * 1000;
+    }
+    uint8_t lines;
+    uint32_t rate;
+    if (hostlink_host_line(&lines, &rate)) {
+        dialup_sync_lines(&dial, lines & IRH_LINE_DTR, lines & IRH_LINE_RTS, rate);
+    }
+    const uint8_t *p;
+    size_t k;
+    while ((k = hostlink_down_peek(&p)) != 0) {
+        if (dialup_syncing(&dial)) {
+            k = dialup_send(&dial, p, k);
+            if (!k) {
+                break;
+            }
+        }
+        hostlink_down_consume(k);
+    }
+    if (sync_lap_drop && esp_timer_get_time() >= sync_lap_drop_at) {
+        sync_lap_drop = false;
+        if (irlap_connected(&ir) && !irlmp_in_use(&lmp) && !beam_busy(&bm) && !call) {
+            irlap_disconnect_request(&ir);
+        }
     }
 }
 
@@ -555,6 +651,11 @@ static const dialup_ops dial_ops = {
     .data_rx = bbs_rx,
     .data_stop = bbs_stop,
     .data_full = bbs_data_full,
+    .sync_start = dial_sync_start,
+    .sync_rx = dial_sync_rx,
+    .sync_stop = dial_sync_stop,
+    .sync_full = dial_sync_full,
+    .sync_lines = dial_sync_lines,
 };
 
 // --- OBEX server on Tiny TP. Each Tiny TP connect is a fresh OBEX stream. ---
@@ -977,6 +1078,235 @@ static uint32_t device_addr(void)
     return a;
 }
 
+static irlap_config lap_cfg;
+
+// --- Raw mode (docs/ir-host.md): a computer has the IR port. IrLAP and
+// everything above it stop, and raw_link (rawlink.c) passes the bytes. All on
+// the irda task. ---
+
+static raw_link raw;
+// The UART's RX timeout in normal and raw mode, in byte times.
+#define RX_TOUT 3
+
+// RX events about every 2 ms of bytes, so RX pieces go out within 5 ms.
+static uint32_t raw_rx_threshold(uint32_t baud)
+{
+    uint32_t n = baud / 5000;
+    return n < 2 ? 2 : n;
+}
+
+static void raw_write(void *ctx, const uint8_t *d, size_t n)
+{
+    uart_write_bytes(IR_UART, d, n);
+}
+
+static bool raw_tx_idle(void *ctx)
+{
+    return uart_ll_is_tx_idle(UART_LL_GET_HW(IR_UART));
+}
+
+static void raw_set_baud(void *ctx, uint32_t baud)
+{
+    ir_set_baud(NULL, baud);
+    uart_set_rx_full_threshold(IR_UART, raw_rx_threshold(baud));
+}
+
+static size_t raw_rx_flush(void *ctx)
+{
+    size_t n = 0;
+    uart_get_buffered_data_len(IR_UART, &n);
+    n += uart_ll_get_rxfifo_len(UART_LL_GET_HW(IR_UART));
+    uart_flush_input(IR_UART);
+    return n;
+}
+
+static void raw_send(void *ctx, const uint8_t *msg, size_t n)
+{
+    hostlink_raw_send(msg, n);
+}
+
+static const raw_io raw_ops = {
+    .write = raw_write,
+    .tx_idle = raw_tx_idle,
+    .set_baud = raw_set_baud,
+    .rx_flush = raw_rx_flush,
+    .send = raw_send,
+};
+
+// On the irhost task: the host queued something, or the claim changed.
+// UART_EVENT_MAX is no UART event, so it only wakes the irda task.
+static void raw_wake(void)
+{
+    uart_event_t e = {.type = UART_EVENT_MAX};
+    xQueueSend(uart_q, &e, 0);
+}
+
+// Pollen has a link (or one starting or closing), a send or a call, so a
+// raw claim can't stop IrLAP.
+static bool raw_busy(void)
+{
+    return irlap_connected(&ir) || ir.state == IRLAP_SETUP || ir.state == IRLAP_PCLOSE || beam_busy(&bm)
+           || dial.phase == DIALUP_LOGIN || dial.phase == DIALUP_PPP || dial.phase == DIALUP_DATA;
+}
+
+// Takes the IR from IrLAP for claim gen: its last frame goes, then 9600.
+// raw_check made sure no link, send or call is up, so nothing breaks.
+static void raw_begin(uint16_t gen)
+{
+    if (find_id) {
+        uis_found(find_id, NULL, 0, true);
+        find_id = 0;
+    }
+    find_retry = false;
+    uart_wait_tx_done(IR_UART, pdMS_TO_TICKS(500));
+    if (cur_baud != 9600) {
+        ir_set_baud(NULL, 9600);
+    }
+    uart_set_rx_full_threshold(IR_UART, raw_rx_threshold(9600));
+    uart_enable_intr_mask(IR_UART, UART_INTR_FRAM_ERR);
+    uart_flush_input(IR_UART);
+    raw_start(&raw, &raw_ops, hostlink_raw_queue(), gen, 9600);
+    ESP_LOGI(TAG, "raw mode: IrLAP stopped, the computer has the IR");
+}
+
+// The claim has gone: TX still in the UART leaves (at most RAW_AHEAD_US or
+// 64 bytes), then IrLAP and the services start afresh at 9600.
+static void raw_end(void)
+{
+    raw_stop(&raw);
+    uart_wait_tx_done(IR_UART, pdMS_TO_TICKS(500));
+    uart_disable_intr_mask(IR_UART, UART_INTR_FRAM_ERR);
+    uart_set_rx_full_threshold(IR_UART, IRLAP_RX_CHUNK);
+    if (cur_baud != 9600) {
+        ir_set_baud(NULL, 9600);
+    }
+    uart_flush_input(IR_UART);
+    irlap_init(&ir, &lap_cfg, &ops, NULL);
+    start_services();
+#if LOG_FRAMES
+    sir_decoder_init(&rx_log_dec);
+    sir_decoder_init(&tx_log_dec);
+#endif
+    ESP_LOGI(TAG, "raw mode over, IrLAP listening at 9600");
+}
+
+// Starts or stops raw mode as raw claims come and go. True while it's on.
+static bool raw_check(void)
+{
+    hostlink_owner_t ho = hostlink_owner();
+    raw_queue *q = hostlink_raw_queue();
+    bool want = q && ho.holder && ho.mode == IRH_MODE_RAW;
+    if (raw.on && (!want || ho.gen != raw.gen)) {
+        raw_end();
+    }
+    // The claim was granted on the irhost task; a PDA may have linked since.
+    // Then Pollen keeps the IR and takes the claim back (RELEASED 3).
+    static bool refused;
+    static uint16_t refused_gen;
+    if (want && !raw.on && !(refused && refused_gen == ho.gen)) {
+        if (raw_busy()) {
+            refused = true;
+            refused_gen = ho.gen;
+            hostlink_take_back(ho.gen);
+            ESP_LOGW(TAG, "raw claim taken back, Pollen has a link, send or call up");
+        } else {
+            raw_begin(ho.gen);
+        }
+    }
+    if (!raw.on && q) {
+        rawq_drain(q);
+    }
+    return raw.on;
+}
+
+// A UART event in raw mode. Bytes are timed from when the event came: the
+// last one ended then, or RX_TOUT byte times before on a timeout.
+static void raw_uart_event(const uart_event_t *ev)
+{
+    static uint8_t b[256];
+    uint32_t bt = raw_byte_us(raw.baud);
+    int64_t t = esp_timer_get_time();
+    size_t left = 0;
+    uint8_t errs = 0;
+    switch (ev->type) {
+    case UART_DATA:
+        left = ev->size;
+        if (ev->timeout_flag) {
+            t -= RX_TOUT * bt;
+        }
+        break;
+    case UART_FRAME_ERR:
+    case UART_PARITY_ERR:
+    case UART_BREAK:
+        errs = RAW_RX_FRAMING;
+        break;
+    case UART_FIFO_OVF:
+    case UART_BUFFER_FULL:
+        // Bytes were lost; read all there is.
+        errs = RAW_RX_OVERFLOW;
+        uart_get_buffered_data_len(IR_UART, &left);
+        break;
+    default:
+        // TX queued or the claim changed: raw_step looks.
+        return;
+    }
+    if (errs) {
+        raw_rx(&raw, NULL, 0, (uint64_t)t, errs);
+    }
+    while (left) {
+        int n = uart_read_bytes(IR_UART, b, left < sizeof(b) ? left : sizeof(b), 0);
+        if (n <= 0) {
+            break;
+        }
+        left -= (size_t)n;
+        raw_rx(&raw, b, (size_t)n, (uint64_t)t - (uint64_t)left * bt, 0);
+    }
+}
+
+// Runs raw_step until it wants to wait, and returns how many ticks to wait
+// on the UART queue. A TX_DONE or the end of a mute that's under 2 ms away
+// is waited for here, so its time is right to a few microseconds; a host
+// write meanwhile cuts the wait short.
+static TickType_t raw_turn(void)
+{
+    raw_queue *q = hostlink_raw_queue();
+    for (int i = 0; i < 64; i++) {
+        uint64_t now = (uint64_t)esp_timer_get_time();
+        raw_wait w = raw_step(&raw, now);
+        if (w.at <= now) {
+            continue;
+        }
+        if (w.precise && w.at - now <= 2000) {
+            size_t used = bytering_used(&q->ring);
+            while ((uint64_t)esp_timer_get_time() < w.at && bytering_used(&q->ring) == used) {
+                esp_rom_delay_us(2);
+            }
+            continue;
+        }
+        uint64_t until = w.precise ? w.at - 1500 : w.at;
+        uint64_t ms = (until - now + 999) / 1000;
+        return pdMS_TO_TICKS(ms < 1 ? 1 : ms > 100 ? 100 : ms);
+    }
+    return 1;
+}
+
+// Console and screen commands while the computer has the IR: no sends.
+static void raw_cmd(void)
+{
+    send_cmd c;
+    if (!xQueueReceive(cmd_q, &c, 0)) {
+        return;
+    }
+    if (c.kind == CMD_DISCOVER) {
+        uis_found(c.id, NULL, 0, true);
+    } else if (c.kind == CMD_SEND) {
+        path_release(c.path);
+        send_refused(c.id, "busy, a computer has the IR", "", "computer has IR");
+    } else {
+        handle_cmd(&c);
+    }
+}
+
 // --- The irda task: the only caller of irlap_* ---
 
 static void feed(const uint8_t *buf, size_t n)
@@ -1003,7 +1333,7 @@ static void feed(const uint8_t *buf, size_t n)
 
 static void irda_task(void *arg)
 {
-    irlap_config cfg = {
+    lap_cfg = (irlap_config){
         .addr = device_addr(),
         // Hint byte 1: computer, with the extension bit. Byte 2: IrCOMM and OBEX.
         .hints = {0x84, 0x24},
@@ -1012,23 +1342,28 @@ static void irda_task(void *arg)
         .baud_mask = IRLAP_BAUD_SIR_ALL,
         .min_turn_us = 1000,
     };
-    irlap_init(&ir, &cfg, &ops, NULL);
+    irlap_init(&ir, &lap_cfg, &ops, NULL);
     start_services();
 #if LOG_FRAMES
     sir_decoder_init(&rx_log_dec);
     sir_decoder_init(&tx_log_dec);
 #endif
     ESP_LOGI(TAG, "IrLAP secondary up, address %08lx, nickname \"%s\"",
-             (unsigned long)irlap_addr(&ir), cfg.nickname);
+             (unsigned long)irlap_addr(&ir), lap_cfg.nickname);
 
     static uint8_t buf[1024];
     uint32_t stats_good = 0, stats_bad = 0;
     int64_t stats_at = esp_timer_get_time(), frames_at = stats_at;
     bool call_shown = false;
     uart_event_t ev;
+    TickType_t raw_ticks = 1;
     for (;;) {
-        if (xQueueReceive(uart_q, &ev, pdMS_TO_TICKS(POLL_MS))) {
-            switch (ev.type) {
+        if (xQueueReceive(uart_q, &ev, raw.on ? raw_ticks : pdMS_TO_TICKS(POLL_MS))) {
+            if (raw.on) {
+                do {
+                    raw_uart_event(&ev);
+                } while (xQueueReceive(uart_q, &ev, 0));
+            } else switch (ev.type) {
             case UART_DATA:
                 for (;;) {
                     int n = uart_read_bytes(IR_UART, buf, sizeof(buf), 0);
@@ -1050,6 +1385,12 @@ static void irda_task(void *arg)
                 break;
             }
         }
+        // Raw mode leaves IrLAP and the services alone until the claim ends.
+        if (raw_check()) {
+            raw_ticks = raw_turn();
+            raw_cmd();
+            continue;
+        }
         send_cmd cmd;
         if (xQueueReceive(cmd_q, &cmd, 0)) {
             handle_cmd(&cmd);
@@ -1065,12 +1406,16 @@ static void irda_task(void *arg)
             }
         }
         irlap_poll(&ir);
-        // lwIP's output into the line before IrLMP pulls from it.
+        bool call = dial.phase == DIALUP_LOGIN || dial.phase == DIALUP_PPP
+            || dial.phase == DIALUP_DATA;
+        // lwIP's and the computer's output into the line before IrLMP pulls
+        // from it.
         pppserver_pump(&dial);
         bbs_pump(&dial);
+        sync_turn(call);
         irlmp_poll(&lmp);
         dialup_poll(&dial);
-        bool call = dial.phase == DIALUP_LOGIN || dial.phase == DIALUP_PPP
+        call = dial.phase == DIALUP_LOGIN || dial.phase == DIALUP_PPP
             || dial.phase == DIALUP_DATA;
         if (call != call_shown) {
             call_shown = call;
@@ -1513,6 +1858,115 @@ static void cmd_usb(void)
            st.owned && !st.available ? " (not mounted)" : "", st.users);
 }
 
+// irhost key [new]: the IR key and certificate fingerprint for the link on
+// Wi-Fi, or a new key.
+static void cmd_irhost_key(bool renew)
+{
+    if (renew && !irtcp_key_new()) {
+        printf("irhost: no IR key yet, turn it on with irhost wifi on\n");
+        return;
+    }
+    if (renew) {
+        // The key task saves it; wait for it so the new one is printed.
+        for (int i = 0; i < 50; i++) {
+            irtcp_state ts;
+            irtcp_status(&ts);
+            if (!ts.making) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+    }
+    char key[IRK_KEY_LEN + 1], fp[IRK_FP_TEXT];
+    if (!irtcp_key(key) || !irtcp_fingerprint(fp)) {
+        irtcp_state ts;
+        irtcp_status(&ts);
+        printf("irhost: %s\n", ts.making ? "making the key, try again in a moment"
+                                         : "no IR key yet, turn it on with irhost wifi on");
+        return;
+    }
+    printf("irhost: IR key %s\nirhost: SHA-256 %s\n", key, fp);
+    memset(key, 0, sizeof(key));
+}
+
+// irhost wifi on|off, irhost key [new], irhost: the IR host link's port,
+// sessions, who has the IR and counts.
+static void cmd_irhost(char *args)
+{
+    char *argv[3];
+    int n = cmdargs_split(args, argv, NULL, 3);
+    if (n == 2 && strcmp(argv[0], "wifi") == 0 && (!strcmp(argv[1], "on") || !strcmp(argv[1], "off"))) {
+        if (!irtcp_set(strcmp(argv[1], "on") == 0)) {
+            printf("irhost: couldn't save it\n");
+        }
+    } else if (n >= 1 && strcmp(argv[0], "key") == 0 && (n == 1 || (n == 2 && !strcmp(argv[1], "new")))) {
+        cmd_irhost_key(n == 2);
+        return;
+    } else if (n != 0) {
+        printf("usage: irhost, irhost wifi on|off, irhost key [new]\n");
+        return;
+    }
+    hostlink_status_t st;
+    hostlink_status(&st);
+    irtcp_state ts;
+    irtcp_status(&ts);
+    if (!st.started) {
+        printf("irhost: didn't start\n");
+        return;
+    }
+    if (st.usb_port) {
+        printf("irhost: USB port %s, %s; ", st.port_open ? "open" : "closed",
+               !st.port_open ? "no session" : st.hello ? "session up" : "waiting for HELLO");
+    } else {
+        printf("irhost: no USB port%s; ", usbhost_mode() == USB_MODE_DRIVE ? " in Flash drive mode" : "");
+    }
+    printf("IR with %s", st.owner.holder == IRH_HOLDER_USB ? "the USB host"
+                         : st.owner.holder == IRH_HOLDER_TCP ? "a network host" : "Pollen");
+    if (st.owner.holder) {
+        printf(" (%s)", irh_mode_name(st.owner.mode));
+    }
+    printf("\nirhost: %lu messages in, %lu out, %lu errors, %lu bytes skipped, %lu claims,"
+           " %lu refused, %lu timeouts, %lu bytes not sent\n",
+           (unsigned long)st.n.msgs_in, (unsigned long)st.n.msgs_out, (unsigned long)st.n.errs,
+           (unsigned long)st.n.skipped, (unsigned long)st.n.claims, (unsigned long)st.n.refused,
+           (unsigned long)st.n.timeouts, (unsigned long)st.write_drops);
+    char ip[16] = "";
+    if (ts.connected) {
+        ip4_addr_t a = {.addr = ts.peer};
+        ip4addr_ntoa_r(&a, ip, sizeof(ip));
+    }
+    printf("irhost: Wi-Fi %s, port %d, %s; %lu sessions, %lu refused (busy), %lu failed, %lu locked out\n",
+           !ts.on ? "off" : ts.making ? "on, making the key" : !ts.ready ? "on, no key"
+           : ts.listening ? "on" : "on, waiting for Wi-Fi",
+           IRTCP_PORT, ts.connected ? (st.tcp_hello ? "session up" : "waiting for HELLO") : "no session",
+           (unsigned long)ts.sessions, (unsigned long)ts.refused, (unsigned long)ts.failed,
+           (unsigned long)ts.locked);
+    if (ts.connected) {
+        printf("irhost: Wi-Fi host %s, %lu messages in, %lu out, %lu errors, %lu claims, %lu bytes not sent\n",
+               ip, (unsigned long)st.tcp_n.msgs_in, (unsigned long)st.tcp_n.msgs_out,
+               (unsigned long)st.tcp_n.errs, (unsigned long)st.tcp_n.claims,
+               (unsigned long)st.tcp_write_drops);
+    }
+    printf("irhost: sync %s, %lu links, %lu bytes to the PDA, %lu from it, %lu waiting,"
+           " %lu lost\n",
+           st.link_up ? (st.link_kind == IRH_KIND_PALM ? "link up (Palm)" : "link up (CE)")
+           : "no link",
+           (unsigned long)st.n.links, (unsigned long)st.n.data_in, (unsigned long)st.n.data_out,
+           (unsigned long)st.up_waiting, (unsigned long)st.lost);
+    // Counts read from the irda task's copy; good enough for a look.
+    const raw_counts *rn = &raw.n;
+    printf("irhost: raw %s at %lu, TX %lu bytes in %lu bursts (%lu bad baud, %lu cut, %lu full,"
+           " %lu bytes dropped), %lu queued\n",
+           raw.on ? "on" : "off", (unsigned long)raw.baud, (unsigned long)rn->tx_bytes,
+           (unsigned long)rn->tx_bursts, (unsigned long)rn->bad_baud, (unsigned long)rn->cut,
+           (unsigned long)rn->full, (unsigned long)rn->dropped, (unsigned long)st.raw_queued);
+    printf("irhost: raw RX %lu bytes in %lu bursts, %lu pieces, %lu echo, %lu framing,"
+           " %lu overflow, %lu lost\n",
+           (unsigned long)rn->rx_bytes, (unsigned long)rn->rx_bursts, (unsigned long)rn->rx_pieces,
+           (unsigned long)rn->echo, (unsigned long)rn->framing, (unsigned long)rn->overflow,
+           (unsigned long)st.raw_lost);
+}
+
 // usbmode computer|drive: saved, used from the next restart.
 static void cmd_usbmode(char *args)
 {
@@ -1664,6 +2118,8 @@ static void run_command(char *line)
         storage_release();
     } else if (strcmp(line, "usb") == 0) {
         cmd_usb();
+    } else if (strcmp(line, "irhost") == 0) {
+        cmd_irhost(args);
     } else if (strcmp(line, "usbmode") == 0) {
         cmd_usbmode(args);
     } else if (strcmp(line, "send") == 0) {
@@ -1699,7 +2155,7 @@ static void run_command(char *line)
     } else if (strcmp(line, "devices") == 0) {
         cmd_devices(args);
     } else if (*line) {
-        printf("commands: ls, send PATH [ADDR], cancel, format yes, usb, usbmode [computer | drive],"
+        printf("commands: ls, send PATH [ADDR], cancel, format yes, usb, usbmode [computer | drive], irhost [wifi on|off | key [new]],"
                " wifi [SSID PASSWORD | off], tz [TZ], net, phone, input, webpass [PASSWORD | off],"
                " tls [on | off], tls plain [on | off], proxy [on | off | pictures off|grey|colour | width 160|320 | page 16|30|60 | wiki on|off], devices [rm NAME | mv NAME NEW]\n");
     }
@@ -1798,7 +2254,7 @@ void app_main(void)
     // Data event after 3 idle symbols, so a frame is handled right after its EOF,
     // and every IRLAP_RX_CHUNK bytes, so irlap sees a frame coming in before
     // its timers run out.
-    ESP_ERROR_CHECK(uart_set_rx_timeout(IR_UART, 3));
+    ESP_ERROR_CHECK(uart_set_rx_timeout(IR_UART, RX_TOUT));
     ESP_ERROR_CHECK(uart_set_rx_full_threshold(IR_UART, IRLAP_RX_CHUNK));
 
     // Log the clock at each SIR speed once while still in reset, then go back to 9600.
@@ -1831,6 +2287,12 @@ void app_main(void)
     // meanwhile. The native USB port is a drive for a computer or a host
     // for a flash drive, never both.
     storage_init(usbhost_mode() == USB_MODE_COMPUTER);
+    // The IR host link, with its serial port next to the drive in Computer
+    // mode.
+    if (!hostlink_start(usbhost_mode() == USB_MODE_COMPUTER)) {
+        ESP_LOGE(TAG, "no IR host link over USB");
+    }
+    hostlink_raw_set_wake(raw_wake);
     if (usbhost_mode() == USB_MODE_DRIVE && !usbhost_start()) {
         ESP_LOGE(TAG, "no flash drives");
     }
@@ -1848,6 +2310,9 @@ void app_main(void)
         ESP_LOGE(TAG, "BBS calls: out of memory, every number goes to the internet");
     }
     wifi_init();
+    if (!irtcp_init()) {
+        ESP_LOGE(TAG, "IR host link on Wi-Fi: out of memory");
+    }
     if (ppp_ok && !tls_offload_init()) {
         ESP_LOGE(TAG, "TLS offload: out of memory");
     }

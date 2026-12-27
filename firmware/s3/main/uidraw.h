@@ -42,6 +42,7 @@ typedef enum {
     SCR_DRIVE_FILE,              // what to do with a file on it
     SCR_DEVICES,                 // devices paired for the secure IR link
     SCR_PAIR_KEY,                // a new device's key, shown once
+    SCR_IR_KEY,                  // the IR key and certificate fingerprint (irtcp.h)
 } screen_id;
 
 // Home pages, turned through with the encoder.
@@ -61,6 +62,7 @@ typedef enum {
     ACT_DISCARD_TEXT,
     ACT_USB_MODE,                // change the USB mode and restart
     ACT_FORGET_DEVICE,           // remove a paired device
+    ACT_TAKE_BACK,               // end the computer's IR claim
 } action;
 
 typedef enum {
@@ -72,6 +74,7 @@ typedef enum {
 // Settings items. Each belongs to one group, listed by ui_set_items.
 enum {
     SET_INBOX, SET_WIFI, SET_FORGET, SET_TZ, SET_DATE, SET_WEBPASS, SET_PHONE, SET_TLS, SET_PLAIN, SET_PROXY, SET_PROXY_PICS, SET_PROXY_PICW, SET_PROXY_PAGE, SET_PROXY_WIKI, SET_SAVER, SET_SAVER_T, SET_TIMEOUT, SET_CONTRAST, SET_LED, SET_USBMODE, SET_SAVETO, SET_FORMAT,
+    SET_IRHOST, SET_IRKEY,
     SET_COUNT,
 };
 
@@ -114,6 +117,8 @@ typedef struct {
     bool qr_full;                       // the network QR alone, filling the screen
     int wifi_rssi;
     bool ir_moving;                     // data going over IR now
+    bool ir_host;                       // a computer has the IR (hostlink.h)
+    bool ir_raw;                        // ...in raw mode, with IrLAP stopped
     uint32_t call_secs;
     const ui_hist *hist;                // bytes a second over the call
     uint32_t rate_bps;                  // the beam or receive under way
@@ -176,6 +181,10 @@ typedef struct {
     uint16_t proxy_picw;                // picture width in pixels, 160 or 320
     uint8_t proxy_page_kb;              // page part size, 16, 30 or 60
     bool proxy_wiki;                    // Wikipedia mode
+    bool irhost_on;                     // IR host on Wi-Fi
+    bool irhost_making;                 // ...its certificate or key is being made
+    char ir_key[9];                     // its IR key, "" before it's made
+    char ir_fp[4][20];                  // the certificate's SHA-256, 4 lines
     int ndev;                           // paired devices
     int set_group;                      // the settings group open, or SG_NONE
 

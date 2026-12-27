@@ -16,6 +16,13 @@
 // - Direct ("IR to a PC"): a 0x7e starts PPP at once, and "CLIENT" (the
 //   Windows direct cable handshake) is answered "CLIENTSERVER", then PPP.
 //
+// While a computer holds a sync claim (docs/ir-host.md, dialup_set_sync) a
+// new IrCOMM connection's first bytes decide where it goes: BE EF ED (Palm
+// SLP) to a Palm sync claim, CLIENT to a CE sync claim, unanswered. Those go
+// to the sync hooks, the rest to the modem as above. Bytes that match so far
+// are held; a mismatch, or DIALUP_ROUTE_MS with no more, gives them to the
+// modem.
+//
 // Same threading as irlmp. No allocation and no platform calls.
 #ifndef DIALUP_H
 #define DIALUP_H
@@ -35,6 +42,19 @@
 #define DIALUP_PROMPT_REPEAT_MS 3000
 // With nothing typed at the prompt for this long the line hangs up.
 #define DIALUP_LOGIN_TIMEOUT_MS 60000
+// A part match for a sync claim's first bytes is given to the modem after
+// this long with nothing more. PDAs send the whole start in one SDU.
+#define DIALUP_ROUTE_MS 250
+
+// Which new connections go to the sync hooks.
+typedef enum dialup_sync {
+    DIALUP_SYNC_NONE,
+    DIALUP_SYNC_PALM,    // BE EF ED
+    DIALUP_SYNC_CE,      // CLIENT
+} dialup_sync;
+
+// Why a sync connection ended, as LINK_DOWN in docs/ir-host.md.
+enum { DIALUP_SYNC_CLOSED = 0, DIALUP_SYNC_LOST = 1, DIALUP_SYNC_RELEASED = 2 };
 
 typedef enum dialup_event {
     DIALUP_EV_OPEN,      // IrCOMM opened; code is the ircomm_mode
@@ -45,6 +65,8 @@ typedef enum dialup_event {
     DIALUP_EV_PPP,       // PPP starts; code 1 if the prompt was skipped
     DIALUP_EV_HANGUP,    // the call ended
     DIALUP_EV_DATA,      // a data call starts
+    DIALUP_EV_SYNC,      // a sync connection starts; code is the dialup_sync
+    DIALUP_EV_SYNC_END,  // ...ends; code is the DIALUP_SYNC_* reason
 } dialup_event;
 
 // now_ms and ppp_rx are required.
@@ -71,6 +93,20 @@ typedef struct dialup_ops {
     // PDA is asked to stop sending (ircomm_hold) until it turns false. A
     // few KB may still come after it turns true.
     bool (*data_full)(void *user);
+    // Sync claims. Unless sync_start is set nothing is routed to them.
+    // A connection starts, with kind its dialup_sync; the bytes read while
+    // deciding follow straight away in sync_rx.
+    void (*sync_start)(void *user, dialup_sync kind);
+    // The PDA's bytes. All of them must be taken: use sync_full to stop more.
+    void (*sync_rx)(void *user, const uint8_t *data, size_t n);
+    // The connection ended, reason a DIALUP_SYNC_*. Also called from inside
+    // dialup_set_sync.
+    void (*sync_stop)(void *user, int reason);
+    // True while the owner can't take more: the PDA is held (ircomm_hold).
+    bool (*sync_full)(void *user);
+    // The PDA's DTR and RTS, and the data rate it set (0 if none), at the
+    // start and on each change.
+    void (*sync_lines)(void *user, bool dtr, bool rts, uint32_t rate);
 } dialup_ops;
 
 typedef enum dialup_phase {
@@ -79,6 +115,7 @@ typedef enum dialup_phase {
     DIALUP_PPP,
     DIALUP_DATA,     // a data call: line bytes to data_rx, no prompt
     DIALUP_DOWN,     // the line hung up; the modem says NO CARRIER next
+    DIALUP_SYNC,     // a sync connection: bytes to and from the sync hooks
 } dialup_phase;
 
 typedef struct dialup {
@@ -105,6 +142,25 @@ typedef struct dialup {
     // Login prompt: stage 0 login, 1 password.
     unsigned login_stage;
     uint32_t login_start, prompt_at;
+    // Sync routing: the claim now, a new connection's first bytes not yet
+    // looked at, how many matched so far (of which pattern) and when the
+    // last of them came.
+    dialup_sync sync_claim;
+    bool fresh;
+    dialup_sync route_kind;
+    uint8_t route_len;
+    uint32_t route_at;
+    // The claim's generation now, and the one the sync connection up
+    // started under.
+    uint16_t sync_gen, link_gen;
+    // The sync connection up, if any.
+    dialup_sync sync_kind;
+    // The PDA's link went down from its end (dialup_lap_down).
+    bool lap_by_peer;
+    // ircomm_close for a released claim is under way.
+    bool releasing;
+    // The computer's DTR and RTS, shown to the PDA as DSR and CD, and CTS.
+    bool host_dtr, host_rts;
     char typed[65];
     size_t typed_len;
     uint8_t out[DIALUP_OUT_BUF];
@@ -129,5 +185,19 @@ size_t dialup_send_room(const dialup *d);
 void dialup_hang_up(dialup *d);
 // PPP is running.
 bool dialup_online(const dialup *d);
+// The sync claim now and its generation (irh_owner gen); call every turn. A
+// sync connection whose claim went or changed, or was replaced by a new
+// claim (a new gen), is closed: sync_stop with DIALUP_SYNC_RELEASED, from
+// here. Returns true if it closed one. A new claim sets the computer's
+// lines on.
+bool dialup_set_sync(dialup *d, dialup_sync claim, uint16_t gen);
+// The computer's lines: DTR and RTS, and a data rate for the PDA (0 for
+// none, sent only on a cooked sync connection).
+void dialup_sync_lines(dialup *d, bool dtr, bool rts, uint32_t rate);
+// Call just before irlmp_link_down: whether the PDA ended the link (its
+// DISC), so a sync connection closing with it reads as closed, not lost.
+void dialup_lap_down(dialup *d, bool by_peer);
+// A sync connection is up.
+bool dialup_syncing(const dialup *d);
 
 #endif

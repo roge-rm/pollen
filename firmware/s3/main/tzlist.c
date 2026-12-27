@@ -13,8 +13,8 @@ const tz_zone tz_zones[] = {
     {"Central", "Central", "CST6CDT,M3.2.0,M11.1.0"},
     {"Saskatchewan", "Sask", "CST6"},
     {"Mountain", "Mountain", "MST7MDT,M3.2.0,M11.1.0"},
-    // Arizona has the same string, so a saved MST7 shows as this one.
-    {"Mountain, no DST", "MST", "MST7"},
+    // UTC-6 all year.
+    {"Alberta Time", "Alberta", "MDT6"},
     {"Arizona", "MST", "MST7"},
     {"Pacific", "Pacific", "PST8PDT,M3.2.0,M11.1.0"},
     {"Alaska", "Alaska", "AKST9AKDT,M3.2.0,M11.1.0"},

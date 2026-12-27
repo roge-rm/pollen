@@ -198,6 +198,23 @@ int webproxy_picture_width(void) { return 160; }
 bool webproxy_set_picture_width(int width) { (void)width; return true; }
 bool webproxy_wiki(void) { return true; }
 bool webproxy_set_wiki(bool on) { (void)on; return true; }
+hostlink_owner_t hostlink_owner(void) { return (hostlink_owner_t){0, 0, 0}; }
+const char *irh_mode_name(uint8_t mode) { (void)mode; return "sync"; }
+static bool g_irtcp = true;
+bool irtcp_set(bool on) { g_irtcp = on; return true; }
+bool irtcp_key_new(void) { return true; }
+void irtcp_status(irtcp_state *st)
+{
+    memset(st, 0, sizeof(*st));
+    st->on = st->ready = st->listening = g_irtcp;
+}
+bool irtcp_key(char out[IRK_KEY_LEN + 1]) { snprintf(out, IRK_KEY_LEN + 1, "K7QW3RMX"); return true; }
+bool irtcp_fingerprint(char out[IRK_FP_TEXT])
+{
+    snprintf(out, IRK_FP_TEXT, "0A:1B:2C:3D:4E:5F:70:81:92:A3:B4:C5:D6:E7:F8:09:"
+             "1A:2B:3C:4D:5E:6F:80:91:A2:B3:C4:D5:E6:F7:08:19");
+    return true;
+}
 static const char g_devs[][PAIR_ID_MAX + 1] = {"dana-1", "office-dana"};
 int pair_names(char names[PAIR_MAX][PAIR_ID_MAX + 1])
 {

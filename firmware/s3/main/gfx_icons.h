@@ -13,6 +13,8 @@ extern const gfx_icon icon_wifi_0, icon_wifi_1, icon_wifi_2, icon_wifi_3, icon_w
 extern const gfx_icon icon_ir;
 extern const gfx_icon *const icon_ir_wave[3];
 extern const gfx_icon icon_ir_wave_0, icon_ir_wave_1, icon_ir_wave_2;
+// A computer has the IR (docs/ir-host.md).
+extern const gfx_icon icon_ir_host;
 extern const gfx_icon icon_phone, icon_usb, icon_computer;
 // File types: app (.prc), database (.pdb), contact (.vcf), text or memo, other.
 extern const gfx_icon icon_file_prc, icon_file_pdb, icon_file_vcf, icon_file_txt, icon_file_other;

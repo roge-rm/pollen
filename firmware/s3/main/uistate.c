@@ -76,6 +76,11 @@ void uis_call(bool active)
     LOCKED(st.call_active = active);
 }
 
+void uis_sync(bool active)
+{
+    LOCKED(st.syncing = active);
+}
+
 void uis_received(const char *name)
 {
     char text[UIS_TEXT_MAX];

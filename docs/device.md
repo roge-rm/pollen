@@ -14,7 +14,7 @@ A bar along the top shows Wi-Fi signal, the IR link (waves while data is moving)
 | Top left | Back to the home screen (back a step on the Wi-Fi and beam screens) |
 | Top right | The outbox, or the inbox from the outbox |
 | Bottom left | Settings |
-| Bottom right | Stop a beam or hang up a call. Press the encoder to confirm, anything else backs out |
+| Bottom right | Stop a beam, hang up a call or take the IR back from a computer that has claimed it. Press the encoder to confirm, anything else backs out |
 
 ## Home
 
@@ -42,7 +42,7 @@ Press top right for the outbox and pick a file. Pollen looks for PDAs in front o
 
 | Group | Settings |
 | --- | --- |
-| Wi-Fi | Network, Web password, Forget Wi-Fi |
+| Wi-Fi | Network, Web password, IR host on Wi-Fi, IR key (with the certificate fingerprint, see [Connecting](ir-host.md#connecting)), Forget Wi-Fi |
 | Dial-up | Phone book, TLS offload, Unsecured TLS1, Web proxy, Pictures (off, grey, colour), Picture width (160, 320), Page size (16, 30, 60 KB), Wikipedia mode |
 | Paired devices | Pair a device, then the paired devices |
 | Files | Open inbox, Save beams to, USB mode, Format storage |

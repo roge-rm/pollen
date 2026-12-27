@@ -1,0 +1,11 @@
+# > host to Pollen, < Pollen to host, = time US or = busy 0|1 for the test.
+# PING before HELLO: ERR 1 (bad message) about type 04.
+> B7 04 04 00 01 00 00 00
+< B7 FE 0E 00 01 04 0B 48 45 4C 4C 4F 20 66 69 72 73 74
+# Stray bytes (AT and a CR): ERR 1 about type 00 once, then skipped up to the HELLO.
+> 41 54 0D B7 01 02 00 01 00
+< B7 FE 11 00 01 00 0E 62 61 64 20 73 74 61 72 74 20 62 79 74 65
+< B7 81 10 00 01 00 1F 00 80 64 00 07 07 66 61 39 34 64 33 38
+# HELLO version 2: ERR 6.
+> B7 01 02 00 02 00
+< B7 FE 11 00 06 01 0E 76 65 72 73 69 6F 6E 20 31 20 6F 6E 6C 79

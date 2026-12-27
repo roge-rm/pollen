@@ -17,6 +17,10 @@ The console is on the board's CH343 USB port at 115200 baud. Lines end in Enter.
 | `format yes` | Formats Pollen's storage | [USB drive](device.md#usb-drive) |
 | `usb` | Shows the USB port's state, or the flash drive's in Drive mode | |
 | `usbmode computer` or `drive` | Sets the USB mode, from the next restart | [Flash drives](device.md#flash-drives) |
+| `irhost` | Shows the IR host link: whether its USB serial port is open, the session, who has the IR, message counts, the sync link with its byte counts and the link on Wi-Fi | [IR host protocol](ir-host.md) |
+| `irhost wifi on` or `off` | Turns the IR host link on Wi-Fi on or off. The first time on, Pollen makes its certificate and IR key | [Connecting](ir-host.md#connecting) |
+| `irhost key` | Shows the IR key and the certificate's SHA-256 fingerprint | |
+| `irhost key new` | Makes a new IR key and ends any session on Wi-Fi | |
 | `phone` | Lists the phone book | [BBS](internet.md#bbs) |
 | `phone add NUMBER HOST[:PORT] NAME` | Adds or replaces an entry, like `phone add 5551000 bbs.example.com:23 Example BBS` | |
 | `phone del NUMBER` | Takes an entry out | |

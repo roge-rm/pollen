@@ -39,6 +39,8 @@
 #include "tzlist.h"
 #include "usbhost.h"
 #include "usbfiles.h"
+#include "hostlink.h"
+#include "irtcp.h"
 
 static const char *TAG = "web";
 
@@ -554,6 +556,13 @@ static esp_err_t status_page(httpd_req_t *req, const char *msg)
     } else {
         pf("idle");
     }
+    hostlink_owner_t ho = hostlink_owner();
+    if (ho.holder) {
+        pf("<br>a computer has it, %s%s", irh_mode_name(ho.mode), us.syncing ? ", syncing" : "");
+        if (ho.mode == IRH_MODE_RAW) {
+            pf(", %lu bps", (unsigned long)us.baud);
+        }
+    }
     if (us.beaming) {
         pf("<br>sending ");
         pe(us.beam_name);
@@ -628,6 +637,33 @@ static esp_err_t status_page(httpd_req_t *req, const char *msg)
     pf("<option value=\"off\"%s>Off</option>", wk ? "" : " selected");
     pf("</select><br><input type=\"submit\" value=\"Save\"></form>");
     pf("<p><a href=\"/go\">Open a web page</a></p>");
+    card_end();
+    irtcp_state its;
+    irtcp_status(&its);
+    card("IR host on Wi-Fi");
+    pf("<p>IR host on Wi-Fi, for Frondly and Frond on a computer: %s.</p><form method=\"post\" action=\"/irhost\">",
+       !its.on ? "off" : its.connected ? "on, a host is connected" : its.listening ? "on"
+       : its.ready ? "on, waiting for Wi-Fi" : "on, making the key");
+    token_field();
+    pf("<input type=\"hidden\" name=\"v\" value=\"%s\"><input type=\"submit\" value=\"%s\"></form>",
+       its.on ? "off" : "on", its.on ? "Turn off" : "Turn on");
+    // The key and fingerprint only on the Wi-Fi side, behind the password.
+    char irkey[IRK_KEY_LEN + 1], fp[IRK_FP_TEXT];
+    if (!from_pda(req) && irtcp_key(irkey) && irtcp_fingerprint(fp)) {
+        char ip[16] = "";
+        uint32_t sta = wifi_ip();
+        if (sta) {
+            ip_str(ip, sizeof(ip), sta);
+        }
+        pf("<table class=\"kv\"><tr><td>Address</td><td>%s port %d</td></tr>"
+           "<tr><td>IR key</td><td><code>%s</code></td></tr>"
+           "<tr><td>SHA-256</td><td><code>%s</code></td></tr></table>",
+           sta ? ip : "pollen.local", IRTCP_PORT, irkey, fp);
+        pf("<form method=\"post\" action=\"/irhost/key\">");
+        token_field();
+        pf("<input type=\"submit\" value=\"New IR key\"></form>");
+    }
+    memset(irkey, 0, sizeof(irkey));
     card_end();
     card("Paired devices");
     if (ndev) {
@@ -740,6 +776,48 @@ static esp_err_t proxy_set_h(httpd_req_t *req)
         ok = webproxy_set_wiki(!strcmp(wk, "on")) && ok;
     }
     return status_page(req, ok ? "Web proxy settings saved." : "Couldn't save it.");
+}
+
+static esp_err_t irhost_post_h(httpd_req_t *req)
+{
+    esp_err_t ret = ESP_OK;
+    if (!changing_form(req, &ret)) {
+        return ret;
+    }
+    char v[4];
+    if (!web_form_get(mem->body, "v", v, sizeof(v)) || (strcmp(v, "on") && strcmp(v, "off"))) {
+        return status_page(req, NULL);
+    }
+    bool on = strcmp(v, "on") == 0;
+    if (!irtcp_set(on)) {
+        return status_page(req, "Couldn't save it.");
+    }
+    return status_page(req, on ? "IR host on Wi-Fi is on." : "IR host on Wi-Fi is off.");
+}
+
+// A new IR key, from the Wi-Fi side only.
+static esp_err_t irhost_key_h(httpd_req_t *req)
+{
+    esp_err_t ret = ESP_OK;
+    if (!changing_form(req, &ret)) {
+        return ret;
+    }
+    if (from_pda(req)) {
+        return status_page(req, NULL);
+    }
+    if (!irtcp_key_new()) {
+        return status_page(req, "Couldn't make a new key.");
+    }
+    // The key task saves it; wait for it so the page shows the new one.
+    for (int i = 0; i < 50; i++) {
+        irtcp_state st;
+        irtcp_status(&st);
+        if (!st.making) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    return status_page(req, "New IR key made.");
 }
 
 // The answer to a change to paired devices.
@@ -1829,7 +1907,7 @@ void web_start(void)
     // Up to 4 can be held by /go jobs (GO_MAX in webproxy.c). LRU purge
     // skips sockets under an async request, so it only closes the others.
     cfg.max_open_sockets = 6;
-    cfg.max_uri_handlers = 30;
+    cfg.max_uri_handlers = 32;
     cfg.lru_purge_enable = true;
     cfg.recv_wait_timeout = 10;    // PPP over IR is slow
     cfg.send_wait_timeout = 10;
@@ -1848,6 +1926,8 @@ void web_start(void)
         {"/tls/plain", HTTP_POST, plain_post_h},
         {"/proxy", HTTP_POST, proxy_post_h},
         {"/proxy/set", HTTP_POST, proxy_set_h},
+        {"/irhost", HTTP_POST, irhost_post_h},
+        {"/irhost/key", HTTP_POST, irhost_key_h},
         {"/pair/del", HTTP_POST, pair_del_h},
         {"/pair/ren", HTTP_POST, pair_ren_h},
         {"/wifi", HTTP_GET, wifi_get_h},

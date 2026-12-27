@@ -1,0 +1,9 @@
+# > host to Pollen, < Pollen to host, = time US or = busy 0|1 for the test.
+> B7 01 02 00 01 00
+< B7 81 10 00 01 00 1F 00 80 64 00 07 07 66 61 39 34 64 33 38
+# CLAIM Palm sync, no flags, and CLAIMED with data_window 4096.
+> B7 02 02 00 02 00
+< B7 82 05 00 02 00 10 00 00
+# RELEASE, and RELEASED because the host asked.
+> B7 03 00 00
+< B7 84 01 00 00

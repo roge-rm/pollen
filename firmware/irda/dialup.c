@@ -9,6 +9,7 @@
 
 static const char client[] = "CLIENT";
 #define CLIENT_LEN 6
+static const uint8_t slp[] = {0xbe, 0xef, 0xed};
 
 static bool reached(uint32_t now, uint32_t at) { return (int32_t)(now - at) >= 0; }
 
@@ -257,11 +258,103 @@ static void end_direct(dialup *d)
     line_down(d);
 }
 
+// --- Sync claims: a new connection routed to the computer ---
+
+static void sync_lines(dialup *d)
+{
+    if (d->ops->sync_lines) {
+        d->ops->sync_lines(d->user, d->comm.dtr, d->comm.rts, d->comm.rate);
+    }
+}
+
+static void start_sync(dialup *d, dialup_sync kind, const uint8_t *first, size_t n)
+{
+    d->fresh = false;
+    d->route_len = 0;
+    d->phase = DIALUP_SYNC;
+    d->sync_kind = kind;
+    d->link_gen = d->sync_gen;
+    d->out_len = 0;
+    event(d, DIALUP_EV_SYNC, (int)kind, kind == DIALUP_SYNC_PALM ? "Palm" : "CE");
+    d->ops->sync_start(d->user, kind);
+    sync_lines(d);
+    d->ops->sync_rx(d->user, first, n);
+}
+
+static void end_sync(dialup *d, int reason)
+{
+    d->phase = DIALUP_IDLE;
+    d->sync_kind = DIALUP_SYNC_NONE;
+    d->out_len = 0;
+    event(d, DIALUP_EV_SYNC_END, reason, NULL);
+    if (d->ops->sync_stop) {
+        d->ops->sync_stop(d->user, reason);
+    }
+}
+
+static const uint8_t *route_pattern(dialup_sync kind, size_t *n)
+{
+    if (kind == DIALUP_SYNC_PALM) {
+        *n = sizeof(slp);
+        return slp;
+    }
+    *n = CLIENT_LEN;
+    return (const uint8_t *)client;
+}
+
+static void to_pollen(dialup *d, const uint8_t *data, size_t n, uint32_t now);
+
+// Not the computer's after all: the held bytes go to Pollen's modem first.
+static void route_fall_back(dialup *d, uint32_t now)
+{
+    size_t plen;
+    const uint8_t *pat = route_pattern(d->route_kind, &plen);
+    size_t held = d->route_len;
+    d->fresh = false;
+    d->route_len = 0;
+    if (held) {
+        to_pollen(d, pat, held, now);
+    }
+}
+
+// The first bytes of a new connection while a claim may be held. Returns
+// how many were taken (held, or passed on to a sync connection); the rest
+// are Pollen's.
+static size_t route(dialup *d, const uint8_t *data, size_t n, uint32_t now)
+{
+    if (d->route_len == 0) {
+        if (d->sync_claim == DIALUP_SYNC_NONE || !d->ops->sync_start || !d->ops->sync_rx) {
+            d->fresh = false;
+            return 0;
+        }
+        d->route_kind = d->sync_claim;
+    }
+    d->route_at = now;
+    size_t plen;
+    const uint8_t *pat = route_pattern(d->route_kind, &plen);
+    for (size_t i = 0; i < n; i++) {
+        if (data[i] != pat[d->route_len]) {
+            route_fall_back(d, now);
+            return i;
+        }
+        if (++d->route_len == plen) {
+            start_sync(d, d->route_kind, pat, plen);
+            if (i + 1 < n) {
+                d->ops->sync_rx(d->user, data + i + 1, n - i - 1);
+            }
+            return n;
+        }
+    }
+    return n;
+}
+
 static void port_opened(void *user)
 {
     dialup *d = user;
     d->direct = false;
     d->match_len = 0;
+    d->fresh = true;
+    d->route_len = 0;
     modem_set_power(&d->mdm, true, now_ms(d));
     event(d, DIALUP_EV_OPEN, d->comm.mode, NULL);
 }
@@ -269,6 +362,14 @@ static void port_opened(void *user)
 static void port_closed(void *user)
 {
     dialup *d = user;
+    d->fresh = false;
+    d->route_len = 0;
+    if (d->phase == DIALUP_SYNC) {
+        int reason = d->releasing ? DIALUP_SYNC_RELEASED
+                     : d->comm.close_reason == IRLMP_LAP_DISCONNECT && !d->lap_by_peer
+                     ? DIALUP_SYNC_LOST : DIALUP_SYNC_CLOSED;
+        end_sync(d, reason);
+    }
     if (d->direct) {
         end_direct(d);
     }
@@ -280,6 +381,23 @@ static void port_from_guest(void *user, const uint8_t *data, size_t n)
 {
     dialup *d = user;
     uint32_t now = now_ms(d);
+    if (d->phase == DIALUP_SYNC) {
+        d->ops->sync_rx(d->user, data, n);
+        return;
+    }
+    size_t i = 0;
+    if (d->fresh) {
+        i = route(d, data, n, now);
+        if (d->fresh || d->phase == DIALUP_SYNC) {
+            return;
+        }
+    }
+    to_pollen(d, data + i, n - i, now);
+}
+
+// The modem, direct mode and the call: everything that isn't a sync claim's.
+static void to_pollen(dialup *d, const uint8_t *data, size_t n, uint32_t now)
+{
     size_t i = 0;
     while (i < n) {
         if (d->direct && d->flag_seen) {
@@ -342,6 +460,9 @@ static void port_from_guest(void *user, const uint8_t *data, size_t n)
 static size_t port_to_guest(void *user, uint8_t *data, size_t max)
 {
     dialup *d = user;
+    if (d->phase == DIALUP_SYNC) {
+        return out_take(d, data, max);
+    }
     if (!d->direct) {
         modem_service(&d->mdm, now_ms(d));
     }
@@ -356,12 +477,29 @@ static void port_lines(void *user, bool dtr, bool rts)
 {
     dialup *d = user;
     (void)rts;
+    if (d->phase == DIALUP_SYNC) {
+        sync_lines(d);
+        return;
+    }
     modem_set_dtr(&d->mdm, dtr, now_ms(d));
+}
+
+static void port_rate(void *user, uint32_t rate)
+{
+    dialup *d = user;
+    (void)rate;
+    if (d->phase == DIALUP_SYNC) {
+        sync_lines(d);
+    }
 }
 
 static uint8_t port_dce_lines(void *user)
 {
     dialup *d = user;
+    if (d->phase == DIALUP_SYNC) {
+        // As a null modem cable: the computer's DTR is DSR and CD, RTS is CTS.
+        return (d->host_rts ? IRCOMM_CTS : 0) | (d->host_dtr ? IRCOMM_DSR | IRCOMM_CD : 0);
+    }
     bool carrier = d->mdm.state == MODEM_ONLINE || d->mdm.state == MODEM_ONLINE_COMMAND
         || (d->direct && d->phase == DIALUP_PPP);
     return IRCOMM_CTS | IRCOMM_DSR | (carrier ? IRCOMM_CD : 0);
@@ -374,6 +512,7 @@ static const ircomm_port_ops port_ops = {
     .to_guest = port_to_guest,
     .guest_lines = port_lines,
     .lines = port_dce_lines,
+    .guest_rate = port_rate,
 };
 
 bool dialup_init(dialup *d, irlmp *lmp, ias_server *ias, uint8_t cooked_lsap, uint8_t raw_lsap,
@@ -382,6 +521,7 @@ bool dialup_init(dialup *d, irlmp *lmp, ias_server *ias, uint8_t cooked_lsap, ui
     memset(d, 0, sizeof(*d));
     d->ops = ops;
     d->user = user;
+    d->host_dtr = d->host_rts = true;
     modem_init(&d->mdm, NULL, &line_ops, d);
     return ircomm_init(&d->comm, lmp, ias, cooked_lsap, raw_lsap, &port_ops, d);
 }
@@ -389,7 +529,16 @@ bool dialup_init(dialup *d, irlmp *lmp, ias_server *ias, uint8_t cooked_lsap, ui
 void dialup_poll(dialup *d)
 {
     bool full = d->phase == DIALUP_DATA && d->ops->data_full && d->ops->data_full(d->user);
+    if (d->phase == DIALUP_SYNC) {
+        full = d->ops->sync_full && d->ops->sync_full(d->user);
+    }
     ircomm_hold(&d->comm, full);
+    if (d->fresh && d->route_len && reached(now_ms(d), d->route_at + DIALUP_ROUTE_MS)) {
+        route_fall_back(d, now_ms(d));
+    }
+    if (d->phase == DIALUP_SYNC) {
+        return;
+    }
     if (d->direct) {
         if (d->phase == DIALUP_DOWN) {
             end_direct(d);
@@ -414,7 +563,7 @@ void dialup_dial_done(dialup *d, modem_result r, bool data)
 
 static bool carrying(const dialup *d)
 {
-    return d->phase == DIALUP_PPP || d->phase == DIALUP_DATA;
+    return d->phase == DIALUP_PPP || d->phase == DIALUP_DATA || d->phase == DIALUP_SYNC;
 }
 
 size_t dialup_send(dialup *d, const uint8_t *data, size_t n)
@@ -437,7 +586,7 @@ size_t dialup_send_room(const dialup *d)
 
 void dialup_hang_up(dialup *d)
 {
-    if (d->phase == DIALUP_LOGIN || carrying(d)) {
+    if (d->phase == DIALUP_LOGIN || d->phase == DIALUP_PPP || d->phase == DIALUP_DATA) {
         d->phase = DIALUP_DOWN;
         d->out_len = 0;
     }
@@ -446,4 +595,42 @@ void dialup_hang_up(dialup *d)
 bool dialup_online(const dialup *d)
 {
     return d->phase == DIALUP_PPP;
+}
+
+bool dialup_set_sync(dialup *d, dialup_sync claim, uint16_t gen)
+{
+    if (claim != DIALUP_SYNC_NONE && (d->sync_claim == DIALUP_SYNC_NONE || gen != d->sync_gen)) {
+        d->host_dtr = d->host_rts = true;
+    }
+    d->sync_claim = claim;
+    d->sync_gen = gen;
+    if (d->fresh && d->route_len && claim != d->route_kind) {
+        route_fall_back(d, now_ms(d));
+    }
+    if (d->phase != DIALUP_SYNC || (claim == d->sync_kind && gen == d->link_gen)) {
+        return false;
+    }
+    d->releasing = true;
+    ircomm_close(&d->comm);
+    d->releasing = false;
+    return true;
+}
+
+void dialup_sync_lines(dialup *d, bool dtr, bool rts, uint32_t rate)
+{
+    d->host_dtr = dtr;
+    d->host_rts = rts;
+    if (rate && d->phase == DIALUP_SYNC) {
+        ircomm_set_rate(&d->comm, rate);
+    }
+}
+
+void dialup_lap_down(dialup *d, bool by_peer)
+{
+    d->lap_by_peer = by_peer;
+}
+
+bool dialup_syncing(const dialup *d)
+{
+    return d->phase == DIALUP_SYNC;
 }

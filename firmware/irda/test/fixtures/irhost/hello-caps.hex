@@ -1,0 +1,6 @@
+# IR host protocol exchanges, replayed by test_irhost.c.
+# > host to Pollen, < Pollen to host, = time US or = busy 0|1 for the test.
+# CAPS here has firmware version fa94d38.
+# HELLO, version 1, and CAPS: SIR speeds, tx_queue 8192, echo guard 100 us, modes Palm sync and CE sync.
+> B7 01 02 00 01 00
+< B7 81 10 00 01 00 1F 00 80 64 00 07 07 66 61 39 34 64 33 38

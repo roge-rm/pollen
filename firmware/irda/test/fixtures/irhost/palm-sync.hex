@@ -1,0 +1,29 @@
+# Palm sync start, replayed by test_sync.c with a PDA on a simulated IR link.
+# > host to Pollen, < Pollen to host. = connect: the PDA (address A1A2A3A4,
+# hints 82 20, nickname TX) links and opens IrCOMM with DTR and RTS on.
+# = pda: bytes from the PDA on IrCOMM. = pda_got: bytes the PDA got.
+# = pda_close: the PDA closes IrCOMM.
+> B7 01 02 00 01 00
+< B7 81 10 00 01 00 1F 00 80 64 00 07 07 66 61 39 34 64 33 38
+# CLAIM Palm sync, CLAIMED with data_window 4096.
+> B7 02 02 00 02 00
+< B7 82 05 00 02 00 10 00 00
+= connect
+# The PDA starts HotSync: an SLP packet with a CMP wakeup. LINK_UP (Palm,
+# its address, hints and name), LINE (DSR, CTS and CD, no rate), then DATA
+# starting BE EF ED.
+= pda BE EF ED 03 03 02 00 0E FF AF 01 C0 00 0A 01 00 01 01 00 00 00 00 00 00 19 35
+< B7 A2 0B 00 01 A4 A3 A2 A1 02 82 20 02 54 58
+< B7 A4 05 00 07 00 00 00 00
+< B7 A0 1A 00 BE EF ED 03 03 02 00 0E FF AF 01 C0 00 0A 01 00 01 01 00 00 00 00 00 00 19 35
+# The host gives 4096 more bytes of credit and answers with a PADP ack. Once
+# that has gone to the PDA, CREDIT gives the 16 bytes back.
+> B7 21 04 00 00 10 00 00
+> B7 20 10 00 BE EF ED 03 03 02 00 04 FF A5 02 C0 00 0A 1A 85
+< B7 A1 04 00 10 00 00 00
+= pda_got BE EF ED 03 03 02 00 04 FF A5 02 C0 00 0A 1A 85
+# The PDA closes IrCOMM: LINK_DOWN 0. The claim stays until RELEASE.
+= pda_close
+< B7 A3 01 00 00
+> B7 03 00 00
+< B7 84 01 00 00

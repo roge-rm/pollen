@@ -41,9 +41,9 @@ static void test_lookup(void)
     }
     CHECK_EQ(tz_find("MST7MDT,M3.2.0,M11.1.0"), 5);
     STR_EQ(tz_short("MST7MDT,M3.2.0,M11.1.0"), "Mountain");
-    // Arizona shares MST7; the first one wins.
-    CHECK_EQ(tz_find("MST7"), 6);
-    STR_EQ(tz_zones[tz_find("MST7")].name, "Mountain, no DST");
+    CHECK_EQ(tz_find("MDT6"), 6);
+    STR_EQ(tz_short("MDT6"), "Alberta");
+    CHECK_EQ(tz_find("MST7"), 7);
     STR_EQ(tz_short("MST7"), "MST");
     STR_EQ(tz_short("UTC0"), "UTC");
     STR_EQ(tz_short("NST3:30NDT,M3.2.0,M11.1.0"), "Nfld");
@@ -64,7 +64,7 @@ static void test_offsets(void)
     } want[] = {
         {"Newfoundland", -210, -150}, {"Atlantic", -240, -180}, {"Eastern", -300, -240},
         {"Central", -360, -300}, {"Saskatchewan", -360, -360}, {"Mountain", -420, -360},
-        {"Mountain, no DST", -420, -420}, {"Arizona", -420, -420}, {"Pacific", -480, -420},
+        {"Alberta Time", -360, -360}, {"Arizona", -420, -420}, {"Pacific", -480, -420},
         {"Alaska", -540, -480}, {"Hawaii", -600, -600}, {"UTC", 0, 0}, {"UK", 0, 60},
         {"Central Europe", 60, 120}, {"Eastern Europe", 120, 180}, {"India", 330, 330},
         {"China", 480, 480}, {"Japan", 540, 540}, {"Sydney", 660, 600},

@@ -1,0 +1,30 @@
+# > host to Pollen, < Pollen to host, = for the test (see test_rawlink.c).
+> B7 01 02 00 01 00
+< B7 81 10 00 01 00 1F 00 80 64 00 07 07 66 61 39 34 64 33 38
+# CLAIM raw with force, and CLAIMED with data_window 0. The speed is 9600.
+> B7 02 02 00 01 01
+< B7 82 05 00 01 00 00 00 00
+# SET_RX 115200 at 1000 us: RX_SET at once, nothing being sent.
+= time 1000
+> B7 11 04 00 00 C2 01 00
+< B7 91 0C 00 00 C2 01 00 E8 03 00 00 00 00 00 00
+# TX seq 1 at 115200 in two pieces: C0 FF 3F 01 with more, then 02 03 C1.
+= time 2000
+> B7 10 0D 00 01 00 00 00 00 C2 01 00 01 C0 FF 3F 01
+= time 2100
+> B7 10 0C 00 01 00 00 00 00 C2 01 00 00 02 03 C1
+# TX_DONE once the last bit has left.
+= time 3000
+< B7 90 0D 00 01 00 00 00 38 0A 00 00 00 00 00 00 00
+# The PDA answers with 8 bytes, the last ending at 5000 us: one RX at the C1.
+= rx 5000 C0 01 73 80 10 02 FF C1
+< B7 92 1E 00 00 C2 01 00 00 D8 10 00 00 00 00 00 00 88 13 00 00 00 00 00 00 00 C0 01 73 80 10 02 FF C1
+# 70 bytes ending at 20000 us: 64 with more and no end time, then the last 6.
+= rx 20000 C0 00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F 10 11 12 13 14 15 16 17 18 19 1A 1B 1C 1D 1E 1F 20 21 22 23 24 25 26 27 28 29 2A 2B 2C 2D 2E 2F 30 31 32 33 34 35 36 37 38 39 3A 3B 3C 3D 3E 3F 40 41 42 43 C1
+< B7 92 56 00 00 C2 01 00 01 9C 36 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 C0 00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F 10 11 12 13 14 15 16 17 18 19 1A 1B 1C 1D 1E 1F 20 21 22 23 24 25 26 27 28 29 2A 2B 2C 2D 2E 2F 30 31 32 33 34 35 36 37 38 39 3A 3B 3C 3D 3E
+< B7 92 1C 00 00 C2 01 00 00 1C 4C 00 00 00 00 00 00 20 4E 00 00 00 00 00 00 00 3F 40 41 42 43 C1
+# RELEASE, and RELEASED.
+= time 30000
+> B7 03 00 00
+< B7 84 01 00 00
+= time 31000
