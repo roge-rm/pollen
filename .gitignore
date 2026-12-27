@@ -27,3 +27,4 @@ sdkconfig.old
 .idea/
 *.swp
 .DS_Store
+__pycache__/
