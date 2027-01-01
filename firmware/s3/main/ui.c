@@ -66,7 +66,6 @@ static const char *TAG = "ui";
 
 #define NVS_NS "pollen"
 #define NOTE_MS 3000             // a pop-up note goes after this long
-#define NOTE_HOLD_MS 8000        // ...or this long for one that has to be read
 
 // Screen updates: at most every FAST_MS while things change or move on
 // screen, else every second.
@@ -1766,13 +1765,17 @@ static bool activity(uint32_t now)
     if (!us.beaming && !us.receiving && rate.count) {
         ui_rate_reset(&rate);
     }
-    if (us.last_seq != last_seen) {
+    // A held note waits for the screen to be on, while it's fresh. Signed,
+    // as it may have come after now was read.
+    bool fresh = us.last_hold && (int32_t)(now - us.last_at) < UIS_HOLD_MS;
+    // A held note that's up is only replaced by another.
+    bool held = note_on && note_held && now - note_at < UIS_HOLD_MS;
+    if (us.last_seq != last_seen && !(fresh && mode != UI_SCREEN_ON)) {
         last_seen = us.last_seq;
-        // A held note isn't replaced by the events that follow it.
-        bool held = note_on && note_held && now - note_at < NOTE_HOLD_MS;
-        if (mode == UI_SCREEN_ON && !held) {
+        if (mode == UI_SCREEN_ON && (!held || us.last_hold)) {
             show_note(us.last);
             note_held = us.last_hold;
+            held = note_held;
         }
         dirty = true;
     }
@@ -1780,7 +1783,7 @@ static bool activity(uint32_t now)
     if (up != wifi_was_up) {
         wifi_was_up = up;
         // The join screen says so itself.
-        if (up && mode == UI_SCREEN_ON && scr != SCR_JOIN) {
+        if (up && mode == UI_SCREEN_ON && scr != SCR_JOIN && !held) {
             show_note("Wi-Fi connected");
         }
         dirty = true;
@@ -1790,7 +1793,7 @@ static bool activity(uint32_t now)
         back_to_pick();
         dirty = true;
     }
-    if (note_on && now - note_at >= (note_held ? NOTE_HOLD_MS : NOTE_MS)) {
+    if (note_on && now - note_at >= (note_held ? UIS_HOLD_MS : NOTE_MS)) {
         note_on = false;
         dirty = true;
     }

@@ -14,6 +14,8 @@
 
 #define UIS_NAME_MAX 48
 #define UIS_TEXT_MAX 40
+// How long a held note (uis_event_hold) is kept from later events.
+#define UIS_HOLD_MS 8000
 // Devices a discovery for the screen reports.
 #define UIS_FOUND_MAX 8
 
@@ -62,6 +64,7 @@ typedef struct {
     char last[UIS_TEXT_MAX];
     uint32_t last_seq;
     bool last_hold;                      // keep it up longer, over later events
+    uint32_t last_at;                    // when it happened, ms since boot (esp_timer)
 
     // Counts files saved to the inbox.
     uint32_t recv_seq;
@@ -122,8 +125,8 @@ void uis_received(const char *name);
 
 // Any task.
 void uis_event(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-// The same, for a note that has to be read: it stays up longer and later
-// events don't replace it.
+// The same, for a note that has to be read: it stays up longer, and plain
+// events in the next UIS_HOLD_MS are dropped.
 void uis_event_hold(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 #endif

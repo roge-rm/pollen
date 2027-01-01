@@ -84,4 +84,22 @@ size_t httpx_header_safe(const char *v, size_t vlen, char *out, size_t size);
 // can't be read, 1 at least, max at most.
 int httpx_retry_after(const char *v, size_t vlen, int64_t now, int max);
 
+// Whether a browser's request head asks for the page untouched, with
+// "X-Pollen: raw" (name and value in any case). ae gets its Accept-Encoding
+// values made safe and joined with ", ", as many whole ones as fit, or
+// "identity" if there are none.
+bool httpx_request_raw(const char *head, size_t len, char *ae, size_t aesize);
+
+// Whether a redirect to "to" goes back to the browser rather than being
+// followed: anything not http(s), and in proxy mode another host, or any
+// redirect for a raw request, so the browser knows the page's address.
+bool httpx_redirect_out(const char *to, bool proxy, bool raw, bool same_host);
+
+// A request's head to a site up to and with "Connection: close", and the
+// Content-Type and Content-Length lines for a POST; no blank line. port
+// only goes in Host if given. Returns the length, or -1 if it doesn't fit.
+int httpx_request_start(char *out, size_t size, bool post, const char *target, size_t tlen, const char *host,
+                        bool given, uint16_t port, const char *ua, const char *accept, const char *enc,
+                        size_t blen);
+
 #endif

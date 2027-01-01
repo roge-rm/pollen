@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The web proxy's HTTP pieces: heads, headers, chunks, cookies, forms.
+#include <stdio.h>
 #include <string.h>
 #include "check.h"
 #include "httpx.h"
@@ -150,8 +151,102 @@ static void test_forms(void)
     CHECK(!strcmp(h, "a??b?xy"));
 }
 
+// X-Pollen: raw, a request passed through untouched.
+static void test_raw(void)
+{
+    char ae[64];
+    const char *a = "GET http://example.com/ HTTP/1.0\r\nHost: example.com\r\nX-Pollen: raw\r\n"
+                    "Accept-Encoding: gzip, deflate\r\n\r\n";
+    CHECK(httpx_request_raw(a, strlen(a), ae, sizeof(ae)));
+    CHECK(!strcmp(ae, "gzip, deflate"));
+    const char *b = "GET http://example.com/ HTTP/1.0\r\nx-pollen:  RAW \r\n\r\n";
+    CHECK(httpx_request_raw(b, strlen(b), ae, sizeof(ae)));
+    CHECK(!strcmp(ae, "identity"));
+    const char *c = "GET http://example.com/ HTTP/1.0\r\nX-POLLEN: Raw\r\nAccept-Encoding: gzip\r\n\r\n";
+    CHECK(httpx_request_raw(c, strlen(c), ae, sizeof(ae)));
+    CHECK(!strcmp(ae, "gzip"));
+    const char *d = "GET http://example.com/ HTTP/1.0\r\nAccept-Encoding: gzip\r\n\r\n";
+    CHECK(!httpx_request_raw(d, strlen(d), ae, sizeof(ae)));
+    const char *e = "GET http://example.com/ HTTP/1.0\r\nX-Pollen: rawer\r\n\r\n";
+    CHECK(!httpx_request_raw(e, strlen(e), ae, sizeof(ae)));
+
+    // Several lines are joined, and only whole codings are kept.
+    const char *j = "GET / HTTP/1.0\r\nAccept-Encoding: gzip\r\nX-Pollen: raw\r\nAccept-Encoding:\r\n"
+                    "Accept-Encoding:  deflate ,, br \r\n\r\n";
+    CHECK(httpx_request_raw(j, strlen(j), ae, sizeof(ae)));
+    CHECK(!strcmp(ae, "gzip, deflate, br"));
+    const char *k = "GET / HTTP/1.0\r\nAccept-Encoding: gzip, deflate;q=0.5, br\r\nAccept-Encoding: x\r\n\r\n";
+    char cut[20];
+    httpx_request_raw(k, strlen(k), cut, sizeof(cut));
+    CHECK(!strcmp(cut, "gzip, deflate;q=0.5"));
+    httpx_request_raw(k, strlen(k), cut, 19);
+    CHECK(!strcmp(cut, "gzip"));
+    const char *l = "GET / HTTP/1.0\r\nAccept-Encoding: a-coding-too-long-to-fit, br\r\n\r\n";
+    httpx_request_raw(l, strlen(l), cut, sizeof(cut));
+    CHECK(!strcmp(cut, "identity"));
+
+    // Redirects: a raw request's all go back to the browser.
+    CHECK(!httpx_redirect_out("http://a/x", true, false, true));
+    CHECK(httpx_redirect_out("https://a/x", true, true, true));
+    CHECK(httpx_redirect_out("http://b/", true, false, false));
+    CHECK(!httpx_redirect_out("https://b/", false, false, false));
+    CHECK(httpx_redirect_out("ftp://a/", false, false, true));
+
+    // To the site: the browser's Accept-Encoding, no X-Pollen.
+    char out[512];
+    const char *accept = "text/html,application/xhtml+xml,*/*;q=0.8";
+    int n = httpx_request_start(out, sizeof(out), false, "/wiki/A?x=1", 11, "en.wikipedia.org", false, 80, "UA/1",
+                                accept, "gzip, deflate", 0);
+    CHECK_EQ(n, (int)strlen(out));
+    CHECK(strstr(out, "\r\nAccept-Encoding: gzip, deflate\r\n") != NULL);
+    CHECK(strstr(out, "Pollen") == NULL);
+    // Without it, the same head as before.
+    n = httpx_request_start(out, sizeof(out), false, "/wiki/A?x=1", 11, "en.wikipedia.org", false, 80, "UA/1",
+                            accept, "identity", 0);
+    CHECK(!strcmp(out, "GET /wiki/A?x=1 HTTP/1.1\r\nHost: en.wikipedia.org\r\nUser-Agent: UA/1\r\n"
+                       "Accept: text/html,application/xhtml+xml,*/*;q=0.8\r\nAccept-Language: en-CA,en;q=0.8\r\n"
+                       "Accept-Encoding: identity\r\nConnection: close\r\n"));
+    n = httpx_request_start(out, sizeof(out), true, "f", 1, "h", true, 8443, "UA/1", "*/*", "gzip", 7);
+    CHECK(!strcmp(out, "POST /f HTTP/1.1\r\nHost: h:8443\r\nUser-Agent: UA/1\r\nAccept: */*\r\n"
+                       "Accept-Language: en-CA,en;q=0.8\r\nAccept-Encoding: gzip\r\nConnection: close\r\n"
+                       "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 7\r\n"));
+    CHECK_EQ(httpx_request_start(out, 40, false, "/", 1, "example.com", false, 80, "UA/1", "*/*", "gzip", 0), -1);
+
+    // A gzip body sent chunked comes out byte for byte, NULs and all.
+    static const uint8_t gz[] = {0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x0d, 0x0a,
+                                 0x30, 0x0d, 0x0a, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x86, 0xa6,
+                                 0x10, 0x36, 0x05, 0x00, 0x00, 0x00};
+    uint8_t wire[128];
+    size_t wl = 0;
+    wl += (size_t)snprintf((char *)wire, sizeof(wire), "a\r\n");
+    memcpy(wire + wl, gz, 10);
+    wl += 10;
+    wl += (size_t)snprintf((char *)wire + wl, sizeof(wire) - wl, "\r\n%x\r\n", (unsigned)(sizeof(gz) - 10));
+    memcpy(wire + wl, gz + 10, sizeof(gz) - 10);
+    wl += sizeof(gz) - 10;
+    wl += (size_t)snprintf((char *)wire + wl, sizeof(wire) - wl, "\r\n0\r\n\r\n");
+    for (size_t step = 1; step <= wl; step++) {
+        httpx_chunk ch;
+        httpx_chunk_init(&ch);
+        uint8_t got[64], buf[128];
+        size_t gl = 0;
+        for (size_t i = 0; i < wl; i += step) {
+            size_t k = wl - i < step ? wl - i : step;
+            memcpy(buf, wire + i, k);
+            size_t d = httpx_chunk_feed(&ch, buf, k);
+            memcpy(got + gl, buf, d);
+            gl += d;
+        }
+        CHECK_EQ(gl, sizeof(gz));
+        CHECK(!memcmp(got, gz, sizeof(gz)));
+        CHECK(ch.done);
+        CHECK(!ch.bad);
+    }
+}
+
 void test_httpx(void)
 {
+    test_raw();
     test_heads();
     test_info();
     test_cookies();

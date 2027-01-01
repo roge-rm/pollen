@@ -26,6 +26,8 @@ Settings, on the device under **Dial-up**, on the Status web page or on the cons
 
 Pictures come as small GIFs. JPEG, PNG and GIF work; progressive JPEGs, WebP and SVG don't show. With pictures off, each one shows as its description in brackets, a link you can follow to see it. `proxy` on its own shows the fetches, bytes in and out and the last error.
 
+A browser that does its own work, like pElinks, can send the header `X-Pollen: raw` with a request to get the page untouched: no filter, no parts, no Wikipedia mode and no change of charset. Its Accept-Encoding goes on to the site, so it gets gzip if it asked for it. Redirects all go back to the browser to follow. Pollen still does the HTTPS.
+
 What you type into a page, passwords included, crosses the IR link unencrypted, as with [TLS offload](tls-offload.md) on port 4443.
 
 ## Wikipedia

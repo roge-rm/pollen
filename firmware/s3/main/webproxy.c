@@ -134,6 +134,7 @@ typedef struct {
     bool eof;
     bool gzip;              // Content-Encoding: gzip
     char type[64], charset[24];
+    char ctype[128], enc[64];   // Content-Type and Content-Encoding as given, made safe
     char location[URLX_MAX];
     char disp[160];
     char retry[40];         // Retry-After, as given
@@ -164,6 +165,10 @@ typedef struct {
     char api[URLX_MAX];
     bool json;              // asking an API: Accept JSON
     bool gzip_ok;           // Accept-Encoding: gzip
+    // X-Pollen: raw, the reply goes through as it came; ae is the
+    // browser's Accept-Encoding, sent on to the site.
+    bool raw;
+    char ae[128];
     wp_route route;
     union {
         wp_feed feed;
@@ -946,6 +951,7 @@ static bool read_head(wctx *w, reply *r, fail *why)
     r->chunked = false;
     r->gzip = false;
     r->type[0] = r->charset[0] = r->location[0] = r->disp[0] = r->retry[0] = 0;
+    r->ctype[0] = r->enc[0] = 0;
     httpx_chunk_init(&r->ch);
     r->got = 0;
     r->eof = false;
@@ -954,10 +960,12 @@ static bool read_head(wctx *w, reply *r, fail *why)
     while (httpx_next_header(w->head, hl, &pos, &name, &nl, &val, &vl)) {
         if (httpx_is(name, nl, "content-type")) {
             httpx_ctype(val, vl, r->type, sizeof(r->type), r->charset, sizeof(r->charset));
+            httpx_header_safe(val, vl, r->ctype, sizeof(r->ctype));
         } else if (httpx_is(name, nl, "content-length")) {
             r->clen = strtoll(val, NULL, 10);
         } else if (httpx_is(name, nl, "content-encoding")) {
             r->gzip = (vl == 4 && !strncasecmp(val, "gzip", 4)) || (vl == 6 && !strncasecmp(val, "x-gzip", 6));
+            httpx_header_safe(val, vl, r->enc, sizeof(r->enc));
         } else if (httpx_is(name, nl, "transfer-encoding")) {
             r->chunked = vl >= 7 && !strncasecmp(val + vl - 7, "chunked", 7);
         } else if (httpx_is(name, nl, "location")) {
@@ -1046,21 +1054,10 @@ static bool send_request(wctx *w, reply *r, const char *url, bool post, const ch
     if (!urlx_target(url, &https, w->host, &port, &given, &target, &tl)) {
         return false;
     }
-    int n = snprintf(w->tmp, sizeof(w->tmp), "%s %s%.*s HTTP/1.1\r\nHost: %s", post ? "POST" : "GET",
-                     target[0] == '/' ? "" : "/", (int)tl, target, w->host);
-    if (given) {
-        n += snprintf(w->tmp + n, sizeof(w->tmp) - (size_t)n, ":%u", port);
-    }
-    n += snprintf(w->tmp + n, sizeof(w->tmp) - (size_t)n,
-                  "\r\nUser-Agent: %s\r\nAccept: %s\r\n"
-                  "Accept-Language: en-CA,en;q=0.8\r\nAccept-Encoding: %s\r\nConnection: close\r\n", UA,
-                  w->json ? "application/json" : "text/html,application/xhtml+xml,*/*;q=0.8",
-                  w->gzip_ok ? "gzip" : "identity");
-    if (post) {
-        n += snprintf(w->tmp + n, sizeof(w->tmp) - (size_t)n,
-                      "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: %u\r\n", (unsigned)blen);
-    }
-    if (n >= (int)sizeof(w->tmp) - 2) {
+    int n = httpx_request_start(w->tmp, sizeof(w->tmp), post, target, tl, w->host, given, port, UA,
+                                w->json ? "application/json" : "text/html,application/xhtml+xml,*/*;q=0.8",
+                                w->raw ? w->ae : w->gzip_ok ? "gzip" : "identity", blen);
+    if (n < 0 || n >= (int)sizeof(w->tmp) - 2) {
         return false;
     }
     if (!site_write(r, w->tmp, (size_t)n)) {
@@ -1143,6 +1140,25 @@ static void serve_html(wctx *w, reply *r, const uint8_t *first, size_t first_len
     page_put(p);
 }
 
+// The rest of the body to the PDA as it comes.
+static void send_body(wctx *w, reply *r)
+{
+    int n;
+    while ((n = body_read(r, w->head, w->io, sizeof(w->io))) > 0) {
+        // Time spent waiting on the PDA doesn't count against the site.
+        int64_t t = now_ms();
+        if (!pda_send(w, w->io, (size_t)n)) {
+            return;
+        }
+        r->end += now_ms() - t;
+    }
+    // A short body with a Content-Length shows as cut to the browser; one
+    // that ends at the close doesn't, so it's only logged here.
+    if (n < 0 || (r->chunked && !r->ch.done) || (!r->chunked && r->clen >= 0 && r->got < (uint64_t)r->clen)) {
+        ESP_LOGW(TAG, "%s: reply cut off after %u bytes%s", w->host, (unsigned)r->got, r->ch.bad ? ", bad chunk" : "");
+    }
+}
+
 // Anything that isn't HTML goes through as it is.
 static void serve_raw(wctx *w, reply *r, const uint8_t *first, size_t first_len)
 {
@@ -1165,15 +1181,28 @@ static void serve_raw(wctx *w, reply *r, const uint8_t *first, size_t first_len)
     if (first_len && !pda_send(w, first, first_len)) {
         return;
     }
-    int n;
-    while ((n = body_read(r, w->head, w->io, sizeof(w->io))) > 0) {
-        // Time spent waiting on the PDA doesn't count against the site.
-        int64_t t = now_ms();
-        if (!pda_send(w, w->io, (size_t)n)) {
-            return;
-        }
-        r->end += now_ms() - t;
+    send_body(w, r);
+}
+
+// X-Pollen: raw. The reply as it came, with its own type and coding, a
+// chunked one sent plain to the close.
+static void serve_pass(wctx *w, reply *r)
+{
+    char extra[256];
+    int n = 0;
+    extra[0] = 0;
+    if (*r->enc) {
+        n += snprintf(extra + n, sizeof(extra) - (size_t)n, "Content-Encoding: %s\r\n", r->enc);
     }
+    if (*r->disp && n < (int)sizeof(extra)) {
+        snprintf(extra + n, sizeof(extra) - (size_t)n, "Content-Disposition: %s\r\n", r->disp);
+    }
+    bool none = r->status == 204 || r->status == 304;
+    if (!pda_head(w, r->status, *r->ctype ? r->ctype : "application/octet-stream", none ? 0 : r->clen, extra) ||
+        none) {
+        return;
+    }
+    send_body(w, r);
 }
 
 // What picture.c reads: the bytes that came with the check for a type,
@@ -2698,7 +2727,7 @@ static void fetch(wctx *w, bool post, const char *body, size_t blen)
 {
     atomic_fetch_add(&fetches, 1);
     atomic_fetch_add(&busy, 1);
-    if (!post && wiki_route(w)) {
+    if (!post && !w->raw && wiki_route(w)) {
         atomic_fetch_sub(&busy, 1);
         return;
     }
@@ -2750,10 +2779,10 @@ static void fetch(wctx *w, bool post, const char *body, size_t blen)
                 error_page(w, w->host, TLS_ERR_BADREQ, "redirect to a bad address");
                 break;
             }
-            bool web = !strncmp(w->next, "http://", 7) || !strncmp(w->next, "https://", 8);
             // In proxy mode another host goes back to the browser, so its
-            // address and cookies follow; so does anything not http(s).
-            if (!web || (w->mode == URLX_PROXY && !urlx_same_host(w->next, w->url))) {
+            // address and cookies follow; so does anything not http(s), and
+            // every redirect of a raw request.
+            if (httpx_redirect_out(w->next, w->mode == URLX_PROXY, w->raw, urlx_same_host(w->next, w->url))) {
                 // "Location: " + the address + CRLF, all in w->tmp.
                 char *loc = w->tmp + 10;
                 size_t room = sizeof(w->tmp) - 13;
@@ -2775,6 +2804,11 @@ static void fetch(wctx *w, bool post, const char *body, size_t blen)
             }
             snprintf(w->url, sizeof(w->url), "%s", w->next);
             continue;
+        }
+        if (w->raw) {
+            serve_pass(w, r);
+            conn_close(&r->c);
+            break;
         }
         // A reply with no type that starts like a page or a picture is
         // taken as one.
@@ -3066,6 +3100,7 @@ static void proxy_request(wctx *w)
     if (urlx_unmark(w->url, w->next, sizeof(w->next))) {
         memcpy(w->url, w->next, sizeof(w->url));
     }
+    w->raw = httpx_request_raw(w->req, hl, w->ae, sizeof(w->ae));
     fetch(w, post, w->body, w->body_len);
 }
 
@@ -3086,6 +3121,7 @@ static void worker_task(void *arg)
         w->cookie_plain[0] = 0;
         w->auth[0] = 0;
         w->host[0] = 0;
+        w->raw = false;
         if (j.kind == JOB_PROXY) {
             w->pda = j.fd;
             w->mode = URLX_PROXY;

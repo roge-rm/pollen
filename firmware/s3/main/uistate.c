@@ -4,6 +4,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "beam.h"
 
@@ -20,6 +21,20 @@ static void copy(char *dst, size_t size, const char *src)
     size_t n = strnlen(src, size - 1);
     memcpy(dst, src, n);
     dst[n] = 0;
+}
+
+// Sets the last event. A plain one is dropped while a held one is fresh.
+// Call with the lock held.
+static void put_last(const char *text, bool hold)
+{
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    if (!hold && st.last_hold && now - st.last_at < (uint32_t)UIS_HOLD_MS) {
+        return;
+    }
+    copy(st.last, sizeof(st.last), text);
+    st.last_hold = hold;
+    st.last_at = now;
+    st.last_seq++;
 }
 
 void uis_get(uistate *out)
@@ -92,7 +107,7 @@ void uis_received(const char *name)
 {
     char text[UIS_TEXT_MAX];
     snprintf(text, sizeof(text), "Got %s", name);
-    LOCKED(memcpy(st.last, text, sizeof(text)); st.last_seq++; st.recv_seq++);
+    LOCKED(put_last(text, false); st.recv_seq++);
 }
 
 void uis_receive_begin(const char *name, uint32_t total)
@@ -164,7 +179,7 @@ void uis_event(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(text, sizeof(text), fmt, ap);
     va_end(ap);
-    LOCKED(memcpy(st.last, text, sizeof(text)); st.last_hold = false; st.last_seq++);
+    LOCKED(put_last(text, false));
 }
 
 void uis_event_hold(const char *fmt, ...)
@@ -174,5 +189,5 @@ void uis_event_hold(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(text, sizeof(text), fmt, ap);
     va_end(ap);
-    LOCKED(memcpy(st.last, text, sizeof(text)); st.last_hold = true; st.last_seq++);
+    LOCKED(put_last(text, true));
 }

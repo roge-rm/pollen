@@ -2,6 +2,7 @@
 // See httpx.h.
 #include "httpx.h"
 #include <ctype.h>
+#include <stdio.h>
 #include <string.h>
 #include <strings.h>
 #include "charset.h"
@@ -494,4 +495,81 @@ int httpx_retry_after(const char *v, size_t vlen, int64_t now, int max)
         secs = 1;
     }
     return secs > max ? max : secs;
+}
+
+bool httpx_request_raw(const char *head, size_t len, char *ae, size_t aesize)
+{
+    bool raw = false, full = false;
+    size_t n = 0;
+    snprintf(ae, aesize, "identity");
+    size_t pos = 0, nl, vl;
+    const char *name, *val;
+    while (httpx_next_header(head, len, &pos, &name, &nl, &val, &vl)) {
+        if (httpx_is(name, nl, "x-pollen")) {
+            raw = vl == 3 && !strncasecmp(val, "raw", 3);
+        } else if (httpx_is(name, nl, "accept-encoding")) {
+            // One coding at a time, so none is sent cut short.
+            for (size_t i = 0, end; i < vl && !full; i = end + 1) {
+                const char *comma = memchr(val + i, ',', vl - i);
+                end = comma ? (size_t)(comma - val) : vl;
+                size_t a = i, b = end;
+                while (a < b && (val[a] == ' ' || val[a] == '\t')) {
+                    a++;
+                }
+                while (b > a && (val[b - 1] == ' ' || val[b - 1] == '\t')) {
+                    b--;
+                }
+                if (a == b) {
+                    continue;
+                }
+                size_t sep = n ? 2 : 0;
+                if (n + sep + (b - a) >= aesize) {
+                    full = true;
+                    break;
+                }
+                memcpy(ae + n, ", ", sep);
+                n += sep;
+                n += httpx_header_safe(val + a, b - a, ae + n, aesize - n);
+            }
+        }
+    }
+    return raw;
+}
+
+bool httpx_redirect_out(const char *to, bool proxy, bool raw, bool same_host)
+{
+    bool web = !strncmp(to, "http://", 7) || !strncmp(to, "https://", 8);
+    return !web || (proxy && (raw || !same_host));
+}
+
+int httpx_request_start(char *out, size_t size, bool post, const char *target, size_t tlen, const char *host,
+                        bool given, uint16_t port, const char *ua, const char *accept, const char *enc,
+                        size_t blen)
+{
+    int n = snprintf(out, size, "%s %s%.*s HTTP/1.1\r\nHost: %s", post ? "POST" : "GET",
+                     target[0] == '/' ? "" : "/", (int)tlen, target, host);
+    if (n < 0 || (size_t)n >= size) {
+        return -1;
+    }
+    if (given) {
+        n += snprintf(out + n, size - (size_t)n, ":%u", port);
+        if ((size_t)n >= size) {
+            return -1;
+        }
+    }
+    n += snprintf(out + n, size - (size_t)n,
+                  "\r\nUser-Agent: %s\r\nAccept: %s\r\n"
+                  "Accept-Language: en-CA,en;q=0.8\r\nAccept-Encoding: %s\r\nConnection: close\r\n", ua, accept,
+                  enc);
+    if ((size_t)n >= size) {
+        return -1;
+    }
+    if (post) {
+        n += snprintf(out + n, size - (size_t)n,
+                      "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: %u\r\n", (unsigned)blen);
+        if ((size_t)n >= size) {
+            return -1;
+        }
+    }
+    return n;
 }
