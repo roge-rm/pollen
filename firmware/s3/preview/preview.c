@@ -279,6 +279,15 @@ static void sc_home_raw(ui_view *v)
     v->us.baud = 115200;
 }
 
+// A PDA connected with nothing under way yet.
+static void sc_home_linked(ui_view *v)
+{
+    base(v, SCR_STATUS);
+    v->us.linked = true;
+    v->us.baud = 57600;
+    snprintf(v->us.peer, sizeof(v->us.peer), "Jo's Palm");
+}
+
 static void sc_receiving(ui_view *v)
 {
     base(v, SCR_STATUS);
@@ -971,6 +980,7 @@ static const scenario scenarios[] = {
     { "home-network-qr", sc_qr_full, NULL },
     { "home-storage", sc_home_drive, NULL },
     { "home-beaming", sc_home_beaming, NULL },
+    { "home-linked", sc_home_linked, NULL },
     { "home-irhost", sc_home_irhost, NULL },
     { "home-sync", sc_home_sync, NULL },
     { "home-raw", sc_home_raw, NULL },

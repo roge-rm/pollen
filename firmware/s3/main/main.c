@@ -108,6 +108,7 @@ enum {
     EV_DISCONNECT, EV_BAUD, EV_OVERFLOW, EV_STATS, EV_IAS, EV_TTP_CONNECT, EV_DIALUP, EV_PPP_RX,
     EV_TTP_DISCONNECT, EV_OBEX_CONNECT, EV_OBEX_DISCONNECT, EV_PUT_BEGIN,
     EV_DATA_OUT, EV_FOUND, EV_SEND_STAGE, EV_SEND_PROGRESS, EV_SEND_DONE, EV_SEND_ERROR,
+    EV_LAP_STATS, EV_SEND_RESTART, EV_LOSSY, EV_LOSSY_NAME,
 };
 
 typedef struct {
@@ -191,6 +192,17 @@ static void log_task(void *arg)
                      (unsigned long)e.v1, (unsigned long)e.v2, (unsigned long)e.v3,
                      (unsigned long)e.v4);
             break;
+        case EV_LAP_STATS: {
+            // data: resent, resent but not counted, stale replies (uint32 each).
+            uint32_t more[3];
+            memcpy(more, e.data, sizeof(more));
+            ESP_LOGI(TAG, "IrLAP I frames sent %lu (resent %lu, not counted %lu), early re-polls %lu,"
+                     " F-timer ran out %lu, early re-poll backoffs %lu, stale replies %lu",
+                     (unsigned long)e.v1, (unsigned long)more[0], (unsigned long)more[1],
+                     (unsigned long)e.v2, (unsigned long)e.v3, (unsigned long)e.v4,
+                     (unsigned long)more[2]);
+            break;
+        }
         case EV_IAS:
             ESP_LOGI(TAG, "IAS query %s: %s", e.text,
                      e.v1 == IAS_SUCCESS ? "found" : e.v1 == IAS_NO_SUCH_CLASS ? "no such class"
@@ -238,6 +250,10 @@ static void log_task(void *arg)
                 ESP_LOGI(TAG, "IrCOMM to the computer ended (%s)",
                          e.v2 == DIALUP_SYNC_CLOSED ? "PDA closed it"
                          : e.v2 == DIALUP_SYNC_LOST ? "link lost" : "released");
+                break;
+            case DIALUP_EV_LOSSY_DROP:
+                ESP_LOGW(TAG, "IR: dial-up lossy after %lu frames, hanging up so it redials at %u",
+                         (unsigned long)e.v2, (unsigned)IRLAP_LOSSY_BAUD);
                 break;
             }
             break;
@@ -295,6 +311,25 @@ static void log_task(void *arg)
             break;
         case EV_SEND_ERROR:
             ESP_LOGW(TAG, "send: %s", e.text);
+            break;
+        case EV_LOSSY:
+            if (e.v2) {
+                ESP_LOGW(TAG, "IR: %08lx lost %lu of %lu frames at %lu, %u at most from now on",
+                         (unsigned long)e.v1, (unsigned long)e.v3, (unsigned long)e.v4,
+                         (unsigned long)e.v2, (unsigned)IRLAP_LOSSY_BAUD);
+            } else {
+                ESP_LOGW(TAG, "IR: %08lx lossy, %u at most from now on", (unsigned long)e.v1,
+                         (unsigned)IRLAP_LOSSY_BAUD);
+            }
+            break;
+        case EV_LOSSY_NAME:
+            ESP_LOGW(TAG, "IR: %08lx \"%s\" capped at %u (matched by name)", (unsigned long)e.v1,
+                     e.nick, (unsigned)IRLAP_LOSSY_BAUD);
+            break;
+        case EV_SEND_RESTART:
+            ESP_LOGW(TAG, "send: link lossy at %lu (%lu of %lu resent), trying again at %u",
+                     (unsigned long)e.v1, (unsigned long)e.v2, (unsigned long)e.v3,
+                     (unsigned)BEAM_SLOW_BAUD);
             break;
         }
     }
@@ -371,6 +406,67 @@ static void ir_send(void *user, const uint8_t *buf, size_t n)
 #endif
 }
 
+// IR speed cap from the console's irspeed, in NVS `pollen`/`irspeed`. The
+// irda task applies it to the next connection or discovery.
+#define NVS_NS_POLLEN "pollen"
+static const uint32_t ir_speeds[] = {9600, 19200, 38400, 57600, 115200};
+static volatile uint32_t ir_speed_cap = 115200;
+
+static bool ir_speed_valid(uint32_t b)
+{
+    for (size_t i = 0; i < sizeof(ir_speeds) / sizeof(ir_speeds[0]); i++) {
+        if (ir_speeds[i] == b) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// IRLAP_BAUD_* bits for every speed up to cap.
+static uint8_t ir_speed_mask(uint32_t cap)
+{
+    uint8_t m = 0;
+    for (size_t i = 0; i < sizeof(ir_speeds) / sizeof(ir_speeds[0]); i++) {
+        if (ir_speeds[i] <= cap) {
+            m |= (uint8_t)(IRLAP_BAUD_9600 << i);
+        }
+    }
+    return m;
+}
+
+static void ir_speed_load(void)
+{
+    nvs_handle_t h;
+    uint32_t v;
+    if (nvs_open(NVS_NS_POLLEN, NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_u32(h, "irspeed", &v) == ESP_OK && ir_speed_valid(v)) {
+            ir_speed_cap = v;
+        }
+        nvs_close(h);
+    }
+}
+
+// From a task with an internal RAM stack (the console): NVS writes stop the
+// flash cache.
+static bool ir_speed_save(uint32_t b)
+{
+    nvs_handle_t h;
+    if (!ir_speed_valid(b) || nvs_open(NVS_NS_POLLEN, NVS_READWRITE, &h) != ESP_OK) {
+        return false;
+    }
+    bool ok = nvs_set_u32(h, "irspeed", b) == ESP_OK && nvs_commit(h) == ESP_OK;
+    nvs_close(h);
+    if (ok) {
+        ir_speed_cap = b;
+    }
+    return ok;
+}
+
+uint32_t control_ir_speed(void)
+{
+    return ir_speed_cap;
+}
+
 static uint32_t ir_now_ms(void *user)
 {
     return (uint32_t)(esp_timer_get_time() / 1000);
@@ -445,8 +541,11 @@ static void on_discovery_confirm(void *user, const irlap_device *devs, int n, bo
     }
 }
 
+static void lossy_copy_update(void);
+
 static void on_connect(void *user, uint32_t peer, uint32_t baud)
 {
+    lossy_copy_update();   // the connection may have refreshed an entry
     log_ev e = {.kind = EV_CONNECT, .v1 = peer, .v2 = baud,
                 .v3 = ir.qos.tx_data_size | (uint32_t)ir.qos.peer_window << 16,
                 .v4 = ir.qos.tx_max_turn_ms | (uint32_t)ir.qos.peer_min_turn_us << 16};
@@ -563,6 +662,8 @@ static void dial_event(void *user, dialup_event ev, int code, const char *text)
     } else if (ev == DIALUP_EV_SYNC_END) {
         uis_sync(false);
         uis_event("Sync ended");
+    } else if (ev == DIALUP_EV_LOSSY_DROP) {
+        uis_event_hold("Reconnect for a slower link");
     }
 }
 
@@ -908,11 +1009,20 @@ static void send_done(void *user, beam_result result, uint8_t code)
     }
 }
 
+// The link lost too much at a high speed: beam starts over slower.
+static void send_restart(void *user, uint32_t baud, uint32_t resent, uint32_t sent)
+{
+    log_ev e = {.kind = EV_SEND_RESTART, .v1 = baud, .v2 = resent, .v3 = sent};
+    post(&e);
+    uis_beam_restart();
+}
+
 static const beam_ops send_ops = {
     .read = send_read,
     .stage = send_stage,
     .progress = send_progress,
     .done = send_done,
+    .restart = send_restart,
 };
 
 static void handle_cmd(const send_cmd *c)
@@ -1052,6 +1162,38 @@ static void start_services(void)
     }
 }
 
+// Copy of ir.lossy for the console, under lossy_lock.
+static irlap_lossy_entry lossy_copy[IRLAP_LOSSY_N];
+static portMUX_TYPE lossy_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static void lossy_copy_update(void)
+{
+    taskENTER_CRITICAL(&lossy_lock);
+    memcpy(lossy_copy, ir.lossy, sizeof(lossy_copy));
+    taskEXIT_CRITICAL(&lossy_lock);
+}
+
+// A link went lossy above IRLAP_LOSSY_BAUD: later ones with peer go slower.
+// An incoming dial-up that goes lossy early is hung up so the PDA redials.
+static void on_lossy(void *user, uint32_t peer, uint32_t baud, uint32_t resent, uint32_t sent)
+{
+    lossy_copy_update();
+    log_ev e = {.kind = EV_LOSSY, .v1 = peer, .v2 = baud, .v3 = resent, .v4 = sent};
+    post(&e);
+    if (baud) {
+        dialup_link_lossy(&dial, sent);
+    }
+}
+
+// A connection is capped by a list entry matched by nickname and hints.
+static void on_lossy_name(void *user, uint32_t peer, const irlap_device *dev)
+{
+    lossy_copy_update();
+    log_ev e = {.kind = EV_LOSSY_NAME, .v1 = peer};
+    snprintf(e.nick, sizeof(e.nick), "%s", dev->nickname);
+    post(&e);
+}
+
 static const irlap_ops ops = {
     .send = ir_send,
     .now_ms = ir_now_ms,
@@ -1064,6 +1206,8 @@ static const irlap_ops ops = {
     .data_indication = on_data,
     .disconnect_indication = on_disconnect,
     .reset_indication = on_reset,
+    .lossy = on_lossy,
+    .lossy_name_match = on_lossy_name,
 };
 
 // Device address from the low four bytes of the factory MAC.
@@ -1181,7 +1325,13 @@ static void raw_end(void)
         ir_set_baud(NULL, 9600);
     }
     uart_flush_input(IR_UART);
+    irlap_lossy_entry lossy[IRLAP_LOSSY_N];   // the lossy list outlasts raw mode
+    memcpy(lossy, ir.lossy, sizeof(lossy));
+    uint8_t lossy_next = ir.lossy_next;
     irlap_init(&ir, &lap_cfg, &ops, NULL);
+    memcpy(ir.lossy, lossy, sizeof(lossy));
+    ir.lossy_next = lossy_next;
+    lossy_copy_update();
     start_services();
 #if LOG_FRAMES
     sir_decoder_init(&rx_log_dec);
@@ -1339,7 +1489,7 @@ static void irda_task(void *arg)
         .hints = {0x84, 0x24},
         .hint_len = 2,
         .nickname = "Pollen",
-        .baud_mask = IRLAP_BAUD_SIR_ALL,
+        .baud_mask = ir_speed_mask(ir_speed_cap),
         .min_turn_us = 1000,
     };
     irlap_init(&ir, &lap_cfg, &ops, NULL);
@@ -1352,7 +1502,7 @@ static void irda_task(void *arg)
              (unsigned long)irlap_addr(&ir), lap_cfg.nickname);
 
     static uint8_t buf[1024];
-    uint32_t stats_good = 0, stats_bad = 0;
+    uint32_t stats_good = 0, stats_bad = 0, stats_i = 0, stats_early = 0, stats_f = 0;
     int64_t stats_at = esp_timer_get_time(), frames_at = stats_at;
     bool call_shown = false;
     uart_event_t ev;
@@ -1405,6 +1555,12 @@ static void irda_task(void *arg)
                 irlap_discovery_request(&ir);
             }
         }
+        // irspeed changes take effect from the next connection.
+        uint8_t speeds = ir_speed_mask(ir_speed_cap);
+        if (ir.cfg.baud_mask != speeds) {
+            ir.cfg.baud_mask = speeds;
+            lap_cfg.baud_mask = speeds;
+        }
         irlap_poll(&ir);
         bool call = dial.phase == DIALUP_LOGIN || dial.phase == DIALUP_PPP
             || dial.phase == DIALUP_DATA;
@@ -1437,6 +1593,17 @@ static void irda_task(void *arg)
                 stats_bad = ir.dec.bad_fcs;
                 log_ev e = {.kind = EV_STATS, .v1 = ir.dec.good, .v2 = ir.dec.bad_fcs,
                             .v3 = ir.dec.overrun, .v4 = ir.dec.aborted};
+                post(&e);
+            }
+            if (ir.i_sent != stats_i || ir.early_repolls != stats_early || ir.f_expiries != stats_f) {
+                stats_i = ir.i_sent;
+                stats_early = ir.early_repolls;
+                stats_f = ir.f_expiries;
+                log_ev e = {.kind = EV_LAP_STATS, .v1 = ir.i_sent, .v2 = ir.early_repolls,
+                            .v3 = ir.f_expiries, .v4 = ir.early_backoffs};
+                uint32_t more[3] = {ir.i_resent, ir.i_resent_dup, ir.stale_replies};
+                memcpy(e.data, more, sizeof(more));
+                e.n = sizeof(more);
                 post(&e);
             }
         }
@@ -1542,6 +1709,10 @@ static control_result queue_send(const char *path, uint32_t addr, uint32_t id, u
     }
     c.size = (uint32_t)st.st_size;
     *size = c.size;
+    if (!c.size) {
+        path_release(c.path);
+        return CONTROL_EMPTY;
+    }
     xQueueSend(cmd_q, &c, portMAX_DELAY);
     return CONTROL_OK;
 }
@@ -1657,6 +1828,9 @@ static void cmd_send(char *args)
         break;
     case CONTROL_NO_FLASH:
         printf("send: no flash drive mounted\n");
+        break;
+    case CONTROL_EMPTY:
+        printf("send: %s is empty, not sent\n", full);
         break;
     }
 }
@@ -1989,6 +2163,44 @@ static void cmd_usbmode(char *args)
     printf("usbmode: %s from the next restart\n", usb_mode_name(m));
 }
 
+// irspeed [9600|19200|38400|57600|115200]: the fastest IR speed offered,
+// saved, used from the next connection.
+static void cmd_irspeed(char *args)
+{
+    char *arg = args + strspn(args, " \t");
+    arg[strcspn(arg, " \t")] = 0;
+    if (!*arg) {
+        printf("irspeed: %lu bps\n", (unsigned long)ir_speed_cap);
+        irlap_lossy_entry lossy[IRLAP_LOSSY_N];
+        taskENTER_CRITICAL(&lossy_lock);
+        memcpy(lossy, lossy_copy, sizeof(lossy));
+        taskEXIT_CRITICAL(&lossy_lock);
+        bool any = false;
+        uint32_t t = ir_now_ms(NULL);
+        for (int i = 0; i < IRLAP_LOSSY_N; i++) {
+            if (lossy[i].dev.addr && t - lossy[i].seen_ms <= IRLAP_LOSSY_MS) {
+                if (!any) {
+                    printf("lossy, 57600 at most until 30 min after its last connection:\n");
+                }
+                printf("  %08lx \"%s\"\n", (unsigned long)lossy[i].dev.addr, lossy[i].dev.nickname);
+                any = true;
+            }
+        }
+        return;
+    }
+    char *end;
+    unsigned long b = strtoul(arg, &end, 10);
+    if (*end || !ir_speed_valid((uint32_t)b)) {
+        printf("usage: irspeed 9600|19200|38400|57600|115200\n");
+        return;
+    }
+    if (!ir_speed_save((uint32_t)b)) {
+        printf("irspeed: couldn't save it\n");
+        return;
+    }
+    printf("irspeed: %lu bps from the next connection\n", b);
+}
+
 // tls [on|off], tls plain [on|off]: the TLS offload for pMail and plain
 // TLS1 on 4443 with devices paired, saved to NVS.
 static void cmd_tls(char *args)
@@ -2122,6 +2334,8 @@ static void run_command(char *line)
         cmd_irhost(args);
     } else if (strcmp(line, "usbmode") == 0) {
         cmd_usbmode(args);
+    } else if (strcmp(line, "irspeed") == 0) {
+        cmd_irspeed(args);
     } else if (strcmp(line, "send") == 0) {
         cmd_send(args);
     } else if (strcmp(line, "format") == 0) {
@@ -2155,7 +2369,7 @@ static void run_command(char *line)
     } else if (strcmp(line, "devices") == 0) {
         cmd_devices(args);
     } else if (*line) {
-        printf("commands: ls, send PATH [ADDR], cancel, format yes, usb, usbmode [computer | drive], irhost [wifi on|off | key [new]],"
+        printf("commands: ls, send PATH [ADDR], cancel, format yes, usb, usbmode [computer | drive], irspeed [9600 | ... | 115200], irhost [wifi on|off | key [new]],"
                " wifi [SSID PASSWORD | off], tz [TZ], net, phone, input, webpass [PASSWORD | off],"
                " tls [on | off], tls plain [on | off], proxy [on | off | pictures off|grey|colour | width 160|320 | page 16|30|60 | wiki on|off], devices [rm NAME | mv NAME NEW]\n");
     }
@@ -2281,6 +2495,7 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(err);
     usbhost_load_settings();
+    ir_speed_load();
 
     // Before the irda task: storage writes stall the cache, so they happen
     // in the storage task. CONFIG_UART_ISR_IN_IRAM keeps UART1 receiving

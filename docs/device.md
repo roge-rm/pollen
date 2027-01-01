@@ -36,6 +36,10 @@ Press the encoder on any home page for the inbox. When something happens, like "
 
 Press top right for the outbox and pick a file. Pollen looks for PDAs in front of it. If there's only one it beams to it straight away. Otherwise it lists them by name to pick from. When two PDAs share a name, the end of each one's IR address is shown beside it.
 
+If a beam at 115200 loses a lot of data early on, Pollen stops and sends the whole file again at 57600.
+
+Any link above 57600 that has more than 15% of Pollen's frames sent again, beamed or dialled in, puts that PDA on a list, and while it's there Pollen offers it 57600 at most, both ways. It stays on the list for 30 minutes from its last connection, or until Pollen restarts. Some PDAs, like the CLIE TG50, take a new IR address now and then, so a PDA with the same name and hints counts as the same one. A dial-up call that gets lossy early on is hung up straight away, so the PDA dials again at 57600; one that gets lossy later keeps going, and the next one is slower. A sync handed to the computer is never hung up. A file with 0 bytes isn't sent; if the computer has just copied it there, give it a few seconds and try again.
+
 ## Settings
 
 <img src="img/settings.png" alt="The settings groups">

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
+#include "beam.h"
 
 static uistate st;
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
@@ -44,12 +45,18 @@ void uis_link_down(void)
 void uis_beam_start(uint32_t id, const char *name, uint32_t total)
 {
     LOCKED(st.beaming = true; st.beam_id = id; st.beam_starts++; st.beam_stage = 0; copy(st.beam_name, sizeof(st.beam_name), name);
-           st.beam_done = 0; st.beam_total = total);
+           st.beam_done = 0; st.beam_total = total; st.beam_slower = false);
 }
 
 void uis_beam_stage(uint8_t stage)
 {
-    LOCKED(st.beam_stage = stage);
+    bool connecting = stage == BEAM_CONNECTING;
+    LOCKED(st.beam_stage = stage; st.beam_slower = st.beam_slower && !connecting);
+}
+
+void uis_beam_restart(void)
+{
+    LOCKED(st.beam_slower = true; st.beam_done = 0);
 }
 
 void uis_beam_progress(uint32_t done, uint32_t total)
@@ -157,5 +164,15 @@ void uis_event(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(text, sizeof(text), fmt, ap);
     va_end(ap);
-    LOCKED(memcpy(st.last, text, sizeof(text)); st.last_seq++);
+    LOCKED(memcpy(st.last, text, sizeof(text)); st.last_hold = false; st.last_seq++);
+}
+
+void uis_event_hold(const char *fmt, ...)
+{
+    char text[UIS_TEXT_MAX];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof(text), fmt, ap);
+    va_end(ap);
+    LOCKED(memcpy(st.last, text, sizeof(text)); st.last_hold = true; st.last_seq++);
 }

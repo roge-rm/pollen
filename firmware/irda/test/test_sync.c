@@ -1141,8 +1141,34 @@ static void replay(const char *name)
     CHECK(w.hn == wn && memcmp(w.h, want, wn) == 0);
 }
 
+// A sync connection, or one a claim may still take, isn't hung up when
+// its link goes lossy early.
+static void test_lossy_kept(void)
+{
+    start(IRH_MODE_PALM);
+    CHECK(!dialup_link_lossy(&w.d, 30));   // fresh, the claim may take it
+    pda_send(slp_start, sizeof(slp_start));
+    CHECK(dialup_syncing(&w.d));
+    CHECK(!dialup_link_lossy(&w.d, 30));
+    run(500);
+    CHECK(S->link_up);
+    CHECK(dialup_syncing(&w.d));
+
+    // Asked for before the sync took the link: checked again at the hang-up.
+    w.d.lossy_drop = true;
+    run(500);
+    CHECK(S->link_up);
+    CHECK(dialup_syncing(&w.d));
+
+    start(IRH_MODE_PALM);
+    w.d.lossy_drop = true;   // fresh, with the claim held
+    run(300);
+    CHECK(S->link_up);
+}
+
 void test_sync(void)
 {
+    test_lossy_kept();
     test_table();
     test_split();
     test_fall_back();

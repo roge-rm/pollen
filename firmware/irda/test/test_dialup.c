@@ -59,9 +59,9 @@ static struct {
     uint8_t ppp_rx[512];
     size_t ppp_rx_len;
     // Events, and the last of each kind.
-    int events[8];
-    int last_code[8];
-    char last_text[8][64];
+    int events[16];
+    int last_code[16];
+    char last_text[16][64];
     // The PDA's view: serial bytes and the last DCE line settings.
     int seen;          // PDUs from Pollen looked at
     char text[2048];
@@ -878,8 +878,59 @@ static void test_held_dial(void)
     CHECK_EQ(w.data_stops, 3);
 }
 
+// A dial-up link listed as lossy within its first DIALUP_LOSSY_EARLY_FRAMES
+// I frames is hung up at once, so the PDA dials again slower. Later ones,
+// and links with IrCOMM not open, carry on.
+static void test_lossy_drop(void)
+{
+    setup();
+    connect_link();
+    CHECK(!dialup_link_lossy(&w.d, 20));   // no IrCOMM yet
+    open_ircomm();
+    dial();
+    CHECK(dialup_link_lossy(&w.d, 30));
+    CHECK(S->link_up);                     // not from inside the callback
+    run(300);
+    CHECK(!S->link_up);
+    CHECK(!P->link_up);
+    CHECK_EQ(S->l.state, IRLAP_NDM);
+    CHECK_EQ(w.events[DIALUP_EV_LOSSY_DROP], 1);
+    CHECK_EQ(w.last_code[DIALUP_EV_LOSSY_DROP], 30);
+    CHECK_EQ(w.ppp_stops, w.ppp_starts);
+
+    setup();
+    connect_link();
+    open_ircomm();
+    dial();
+    CHECK(dialup_link_lossy(&w.d, DIALUP_LOSSY_EARLY_FRAMES));
+    run(300);
+    CHECK(!S->link_up);
+
+    // A claim that comes before the hang-up may still take the link.
+    setup();
+    connect_link();
+    open_ircomm();
+    CHECK(dialup_link_lossy(&w.d, 30));
+    dialup_set_sync(&w.d, DIALUP_SYNC_PALM, 1);
+    dialup_poll(&w.d);
+    dialup_set_sync(&w.d, DIALUP_SYNC_NONE, 1);
+    run(300);
+    CHECK(S->link_up);
+    CHECK_EQ(w.events[DIALUP_EV_LOSSY_DROP], 0);
+
+    setup();
+    connect_link();
+    open_ircomm();
+    dial();
+    CHECK(!dialup_link_lossy(&w.d, DIALUP_LOSSY_EARLY_FRAMES + 1));
+    run(300);
+    CHECK(S->link_up);
+    CHECK_EQ(w.events[DIALUP_EV_LOSSY_DROP], 0);
+}
+
 void test_dialup(void)
 {
+    test_lossy_drop();
     test_ias();
     test_cooked();
     test_dial_and_hang_up();

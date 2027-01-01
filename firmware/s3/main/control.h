@@ -20,6 +20,7 @@ typedef enum {
     CONTROL_NO_STORAGE,    // not mounted (not formatted)
     CONTROL_NO_FILE,
     CONTROL_NO_FLASH,      // a path on the flash drive with none mounted
+    CONTROL_EMPTY,         // 0 bytes, as when the computer hasn't written it all yet
 } control_result;
 
 // Queues a send of path (under /data, or /usb on a flash drive) to the device at addr, or the first
@@ -35,5 +36,7 @@ void control_cancel(uint32_t id);
 void control_hang_up(void);
 // Formats the storage partition, erasing it. The result comes as an event.
 control_result control_format(void);
+// The IR speed cap set with the console's irspeed, 9600 to 115200 bps.
+uint32_t control_ir_speed(void);
 
 #endif

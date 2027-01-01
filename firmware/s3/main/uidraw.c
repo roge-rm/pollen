@@ -543,15 +543,25 @@ static const char *stage_text(uint8_t stage)
     }
 }
 
-// A beam out or in: icon and name, a bar, speed and time left, how much and
-// who to or from.
+// The IR link's speed in bps, "" with no link.
+static void fmt_link(char *out, size_t size, const uistate *us)
+{
+    out[0] = 0;
+    if (us->linked) {
+        snprintf(out, size, "%lu", (unsigned long)us->baud);
+    }
+}
+
+// A beam out or in: icon and name, a bar, rate, IR speed and time left, how
+// much and who to or from.
 static void draw_transfer(const ui_view *v, bool out)
 {
     const uistate *us = &v->us;
     const char *name = out ? (us->beaming ? us->beam_name : v->beam_file) : us->recv_name;
     uint32_t done = out ? us->beam_done : us->recv_bytes;
     uint32_t total = out ? us->beam_total : us->recv_total;
-    char a[16], b[16], s[40];
+    char a[16], b[16], s[40], link[12];
+    fmt_link(link, sizeof(link), us);
     int y = mid_y(41) + 1, by = y + 10, ly = y + 23, wy = y + 33;
 
     icon_text_centre(M, y, GFX_W - 2 * M, uidraw_file_icon(name), name, v->slide_ms);
@@ -560,8 +570,15 @@ static void draw_transfer(const ui_view *v, bool out)
         // Before the data: what it's doing.
         moving = true;
         draw_bar_busy(M, by, GFX_W - 2 * M, 9, v->ms);
-        gfx_text_centre_in(0, ly, GFX_W, SF,
-                           us->beaming ? stage_text(us->beam_stage) : "Starting", GFX_ON);
+        const char *what = !us->beaming ? "Starting"
+                           : us->beam_slower ? "Trying again slower" : stage_text(us->beam_stage);
+        if (link[0]) {
+            snprintf(s, sizeof(s), "%s at %s", what, link);
+            if (gfx_text_width(SF, s) <= GFX_W - 2 * M) {
+                what = s;
+            }
+        }
+        gfx_text_centre_in(0, ly, GFX_W, SF, what, GFX_ON);
     } else {
         if (total) {
             int pct = ui_percent(done, total);
@@ -572,15 +589,26 @@ static void draw_transfer(const ui_view *v, bool out)
         } else {
             draw_bar_busy(M, by, GFX_W - 2 * M, 9, v->ms);
         }
+        // The IR speed goes between the rate and the time left, which is
+        // just the time then to make room.
+        int l = M, r = GFX_W - M;
         if (v->rate_bps) {
             ui_fmt_rate(a, sizeof(a), v->rate_bps);
-            gfx_text(M, ly, SF, a, GFX_ON);
+            l = gfx_text(M, ly, SF, a, GFX_ON) + 4;
         }
         int32_t eta = ui_eta(done, total, v->rate_bps);
         if (eta >= 0) {
             ui_fmt_secs(b, sizeof(b), eta);
-            snprintf(s, sizeof(s), "%s left", b);
-            gfx_text_right(GFX_W - M, ly, SF, s, GFX_ON);
+            snprintf(s, sizeof(s), link[0] ? "%s" : "%s left", b);
+            // A very long time left gives way to the speed.
+            int w = gfx_text_width(SF, s);
+            if (!link[0] || l + gfx_text_width(SF, link) + 4 + w <= r) {
+                gfx_text_right(r, ly, SF, s, GFX_ON);
+                r -= w + 4;
+            }
+        }
+        if (link[0]) {
+            gfx_text_centre_in(l, ly, r - l, SF, link, GFX_ON);
         }
     }
 
@@ -633,14 +661,21 @@ static void draw_call(const ui_view *v)
     int tw = gfx_text_width(SF, t);
     gfx_text_right(GFX_W - M, y, SF, t, GFX_ON);
     text_slide(M + 11, y, GFX_W - 2 * M - 11 - tw - 4, name, GFX_ON, v->slide_ms);
+    // The IR speed under the name.
+    char link[12];
+    fmt_link(link, sizeof(link), us);
+    if (link[0]) {
+        snprintf(s, sizeof(s), "%s bps", link);
+        gfx_text(M + 11, y + 9, SF, s, GFX_ON);
+    }
 
     if (!bbs && !v->ppp_line) {
         // Dialled in, not online yet.
-        draw_bar_busy(M, y + 15, GFX_W - 2 * M, 9, v->ms);
-        gfx_text_centre_in(0, y + 28, GFX_W, SF, "Connecting", GFX_ON);
+        draw_bar_busy(M, y + 19, GFX_W - 2 * M, 9, v->ms);
+        gfx_text_centre_in(0, y + 31, GFX_W, SF, "Connecting", GFX_ON);
         return;
     }
-    draw_graph(v, (GFX_W - (2 * UI_HIST_LEN - 1)) / 2, y + 10, 22);
+    draw_graph(v, (GFX_W - (2 * UI_HIST_LEN - 1)) / 2, y + 18, 15);
     // To the PDA, from the PDA, and the last second.
     uint32_t down = bbs ? v->bbs_in : v->ppp_out;
     uint32_t up = bbs ? v->bbs_out : v->ppp_in;
@@ -665,7 +700,16 @@ static void draw_sync(const ui_view *v)
     int x = M + icon_ir_host.w + 3;
     text_icon(M, y, &icon_ir_host);
     text_slide(x, y, GFX_W - M - x, us->peer[0] ? us->peer : "PDA", GFX_ON, v->slide_ms);
-    draw_bar_busy(M, y + 15, GFX_W - 2 * M, 9, v->ms);
+    // The IR speed at the end of the bar.
+    char link[12], t[20];
+    fmt_link(link, sizeof(link), us);
+    int w = GFX_W - 2 * M;
+    if (link[0]) {
+        snprintf(t, sizeof(t), "%s bps", link);
+        gfx_text_right(GFX_W - M, y + 16, SF, t, GFX_ON);
+        w -= gfx_text_width(SF, t) + 4;
+    }
+    draw_bar_busy(M, y + 15, w, 9, v->ms);
     gfx_text_centre_in(0, y + 28, GFX_W, SF, "Syncing with computer", GFX_ON);
 }
 
@@ -682,7 +726,8 @@ static void draw_raw(const ui_view *v)
     gfx_text_centre_in(0, y + 28, GFX_W, SF, "Beam and dial-up off", GFX_ON);
 }
 
-// The clock with the day and date beside it, centred, and the Wi-Fi under.
+// The clock with the day and date beside it, centred, and under it the Wi-Fi,
+// or the PDA and IR speed while one is connected.
 static void draw_idle(const ui_view *v)
 {
     static const char *const days[7] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday",
@@ -703,15 +748,19 @@ static void draw_idle(const ui_view *v)
     int cw = gfx_text_width(DF, clock);
     int w1 = gfx_text_width(SF, l1), w2 = gfx_text_width(f2, l2);
     int bw = cw + 6 + (w1 > w2 ? w1 : w2);
-    bool off = v->wifi == WIFI_OFF;
-    int y = mid_y(DF->height + 4 + (off ? 7 : 16));
+    bool off = v->wifi == WIFI_OFF, linked = v->us.linked;
+    int y = mid_y(DF->height + 4 + (off && !linked ? 7 : 16));
     int x = (GFX_W - bw) / 2;
     gfx_text(x, y, DF, clock, GFX_ON);
     gfx_text(x + cw + 6, y + 1, SF, l1, GFX_ON);
     gfx_text(x + cw + 6, y + 10, f2, l2, GFX_ON);
-    // Wi-Fi under it.
+    // The PDA or the Wi-Fi under it.
     y += DF->height + 4;
-    if (off) {
+    if (linked) {
+        text_centre(M, y, GFX_W - 2 * M, v->us.peer[0] ? v->us.peer : "PDA", v->slide_ms);
+        snprintf(s, sizeof(s), "%lu bps", (unsigned long)v->us.baud);
+        gfx_text_centre_in(0, y + 9, GFX_W, SF, s, GFX_ON);
+    } else if (off) {
         gfx_text_centre_in(0, y, GFX_W, SF, "Wi-Fi off", GFX_ON);
     } else {
         text_centre(M, y, GFX_W - 2 * M, v->wifi_ssid, v->slide_ms);

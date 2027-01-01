@@ -66,6 +66,7 @@ static const char *TAG = "ui";
 
 #define NVS_NS "pollen"
 #define NOTE_MS 3000             // a pop-up note goes after this long
+#define NOTE_HOLD_MS 8000        // ...or this long for one that has to be read
 
 // Screen updates: at most every FAST_MS while things change or move on
 // screen, else every second.
@@ -94,6 +95,7 @@ static screen_id scr;
 static screen_id back_to;         // where a confirm returns
 static action confirm_act;
 static bool note_on;              // a pop-up note is up
+static bool note_held;            // ...and is a held one (uis_event_hold)
 static char note[UIS_TEXT_MAX];
 static uint32_t note_at;
 static uint32_t last_seen;        // uistate's last_seq the notes have shown
@@ -234,6 +236,7 @@ static void show_note(const char *text)
 {
     snprintf(note, sizeof(note), "%s", text);
     note_on = true;
+    note_held = false;
     note_at = now_ms();
 }
 
@@ -676,6 +679,9 @@ static void start_beam(uint32_t addr)
         break;
     case CONTROL_NO_FLASH:
         message("No flash drive", "", scr);
+        break;
+    case CONTROL_EMPTY:
+        message("The file is empty", "", scr);
         break;
     default:
         message("The file is gone", "", scr);
@@ -1762,8 +1768,11 @@ static bool activity(uint32_t now)
     }
     if (us.last_seq != last_seen) {
         last_seen = us.last_seq;
-        if (mode == UI_SCREEN_ON) {
+        // A held note isn't replaced by the events that follow it.
+        bool held = note_on && note_held && now - note_at < NOTE_HOLD_MS;
+        if (mode == UI_SCREEN_ON && !held) {
             show_note(us.last);
+            note_held = us.last_hold;
         }
         dirty = true;
     }
@@ -1781,7 +1790,7 @@ static bool activity(uint32_t now)
         back_to_pick();
         dirty = true;
     }
-    if (note_on && now - note_at >= NOTE_MS) {
+    if (note_on && now - note_at >= (note_held ? NOTE_HOLD_MS : NOTE_MS)) {
         note_on = false;
         dirty = true;
     }

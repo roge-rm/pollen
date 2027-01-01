@@ -24,6 +24,18 @@
 #define BEAM_DISCOVERY_TRIES 3
 // How long the Tiny TP close may take before IrLAP disconnects anyway, in ms.
 #define BEAM_CLOSE_MS 2000
+// Above BEAM_SLOW_BAUD, once BEAM_CHECK_FRAMES I frames have gone out on the
+// link, more than IRLAP_LOSSY_PCT percent of them sent again starts the send
+// over at BEAM_SLOW_BAUD. Once per send, and not once the final Put is built.
+// The device goes on irlap's lossy list too.
+#define BEAM_SLOW_BAUD IRLAP_LOSSY_BAUD
+#define BEAM_CHECK_FRAMES IRLAP_LOSSY_FRAMES
+// After the link is dropped for a restart: wait this long (ms) so the PDA can
+// go back to listening, then discover up to BEAM_RESTART_TRIES times,
+// BEAM_RESTART_GAP_MS apart: about 5 s in all.
+#define BEAM_RESTART_WAIT_MS 2000
+#define BEAM_RESTART_TRIES 5
+#define BEAM_RESTART_GAP_MS 500
 
 typedef enum beam_result {
     BEAM_OK,
@@ -58,6 +70,10 @@ typedef struct beam_ops {
     // Once per beam_start that returned true. code is the OBEX response
     // code for BEAM_REFUSED and BEAM_BAD_REPLY, else 0.
     void (*done)(void *user, beam_result result, uint8_t code);
+    // Optional. The link at baud lost too much (resent of sent I frames), so
+    // the send closes it and starts over at BEAM_SLOW_BAUD. The stage goes
+    // to BEAM_CLOSING, then BEAM_DISCOVERING, and progress starts from 0.
+    void (*restart)(void *user, uint32_t baud, uint32_t resent, uint32_t sent);
 } beam_ops;
 
 typedef struct beam {
@@ -80,6 +96,13 @@ typedef struct beam {
     uint32_t close_start;
     beam_result result;
     uint8_t code;
+
+    // Falling back to BEAM_SLOW_BAUD.
+    bool checked;           // the loss check is done for this send
+    bool restart;           // closing to start over
+    bool slow;              // connecting at BEAM_SLOW_BAUD at most
+    uint32_t i_base, resent_base;   // irlap's counts at link up
+    uint32_t retry_at;      // no discovery retry before this, in ms
 
     // The object.
     char name[OBEX_MAX_NAME];

@@ -23,13 +23,16 @@ static void set_stage(beam *b, beam_stage s)
 static void finish(beam *b, beam_result r, uint8_t code)
 {
     b->stage = BEAM_IDLE;
-    b->retry = b->cancel = b->lap_closing = false;
+    b->retry = b->cancel = b->lap_closing = b->restart = false;
     if (b->ops->done) {
         b->ops->done(b->user, r, code);
     }
 }
 
-// Closes Tiny TP and then the link, reporting r once irlap is down.
+// Closes Tiny TP and then the link, reporting r once irlap is down. For a
+// restart there's no Tiny TP or IrLMP close: what's queued is dropped and
+// irlap sends DISC at once, dropping the link itself if nothing answers.
+// Not from an irlmp or irlap callback when restarting.
 static void close_with(beam *b, beam_result r, uint8_t code)
 {
     if (b->stage == BEAM_CLOSING || b->stage == BEAM_IDLE) {
@@ -39,9 +42,31 @@ static void close_with(beam *b, beam_result r, uint8_t code)
     b->code = code;
     b->close_start = now(b);
     set_stage(b, BEAM_CLOSING);
+    if (b->restart) {
+        irlmp_link_down(b->lmp);   // LSAPs idle, queues empty, Tiny TP and IAS reset
+        b->lap_closing = true;
+        irlap_disconnect_now(b->lap);
+        return;
+    }
     ias_client_close(&b->ias);
     tinytp_disconnect_request(&b->tp, IRLMP_USER_REQUEST);
     beam_poll(b);
+}
+
+// The link is down after close_with: done, or discovery again for a restart
+// (from beam_poll, outside irlap's callback).
+static void closed(beam *b)
+{
+    if (!b->restart || b->cancel) {
+        finish(b, b->cancel && b->restart ? BEAM_CANCELLED : b->result, b->code);
+        return;
+    }
+    b->restart = b->lap_closing = false;
+    b->slow = true;
+    b->tries = 0;
+    b->retry = true;
+    b->retry_at = now(b) + BEAM_RESTART_WAIT_MS;   // the PDA back to listening
+    b->stage = BEAM_DISCOVERING;   // start_discovery reports it
 }
 
 // What a lost channel means at this point.
@@ -210,8 +235,30 @@ static void start_discovery(beam *b)
     irlap_discovery_request(b->lap);
 }
 
+// After a restart: the device sent to before. Its address may have changed,
+// so the same nickname and hints count too. Nothing else does, even the only
+// device found.
+static const irlap_device *pick_again(const beam *b, const irlap_device *devs, int n)
+{
+    for (int i = 0; i < n; i++) {
+        if (devs[i].addr == b->dev.addr) {
+            return &devs[i];
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        if (strcmp(devs[i].nickname, b->dev.nickname) == 0 && devs[i].hint_len == b->dev.hint_len
+            && memcmp(devs[i].hints, b->dev.hints, b->dev.hint_len) == 0) {
+            return &devs[i];
+        }
+    }
+    return NULL;
+}
+
 static const irlap_device *pick(const beam *b, const irlap_device *devs, int n)
 {
+    if (b->slow) {
+        return pick_again(b, devs, n);
+    }
     if (b->want_addr) {
         for (int i = 0; i < n; i++) {
             if (devs[i].addr == b->want_addr) {
@@ -241,16 +288,21 @@ void beam_discovery_confirm(beam *b, const irlap_device *devs, int n, bool media
     }
     const irlap_device *d = pick(b, devs, n);
     if (!d) {
-        if (b->tries < BEAM_DISCOVERY_TRIES) {
+        if (b->tries < (b->slow ? BEAM_RESTART_TRIES : BEAM_DISCOVERY_TRIES)) {
             b->retry = true;   // from beam_poll, outside irlap's callback
+            if (b->slow) {
+                b->retry_at = now(b) + BEAM_RESTART_GAP_MS;
+            }
         } else {
-            finish(b, BEAM_NO_DEVICE, 0);
+            // The device sent to before is gone: the send failed part way.
+            finish(b, b->slow ? BEAM_LINK_LOST : BEAM_NO_DEVICE, 0);
         }
         return;
     }
     b->dev = *d;
     set_stage(b, BEAM_CONNECTING);
-    if (!irlap_connect_request(b->lap, b->dev.addr)) {
+    uint8_t speeds = b->slow ? (uint8_t)(IRLAP_BAUD_SIR_ALL & ~IRLAP_BAUD_115200) : IRLAP_BAUD_SIR_ALL;
+    if (!irlap_connect_request_max(b->lap, b->dev.addr, speeds)) {
         finish(b, BEAM_BUSY, 0);
     }
 }
@@ -264,6 +316,8 @@ void beam_link_up(beam *b)
         close_with(b, BEAM_CANCELLED, 0);
         return;
     }
+    b->i_base = b->lap->i_sent;
+    b->resent_base = b->lap->i_resent;
     set_stage(b, BEAM_QUERYING);
     b->alt_class = false;
     if (!ias_client_query(&b->ias, "OBEX", "IrDA:TinyTP:LsapSel", ias_done, b)) {
@@ -285,16 +339,52 @@ void beam_link_down(beam *b, irlap_reason reason)
         finish(b, b->cancel ? BEAM_CANCELLED : BEAM_LINK_LOST, 0);
         break;
     case BEAM_CLOSING:
-        finish(b, b->result, b->code);
+        closed(b);
         break;
     default:
         break;
     }
 }
 
+// Too many I frames sent again at a high speed: close and start over slower.
+// Never once the final Put is built: it may already be queued or with the
+// peer, and starting over would give it the object twice.
+static void check_loss(beam *b)
+{
+    if (b->checked || b->slow || b->cancel || b->lap->state != IRLAP_NRM_P
+        || (b->stage != BEAM_QUERYING && b->stage != BEAM_OPENING && b->stage != BEAM_SENDING)) {
+        return;
+    }
+    if (b->stage == BEAM_SENDING
+        && (b->obex.final_sent || (b->obex.state != OBEX_CLIENT_CONNECTING
+                                   && b->obex.state != OBEX_CLIENT_PUTTING))) {
+        b->checked = true;
+        return;
+    }
+    uint32_t sent = b->lap->i_sent - b->i_base;
+    if (sent < BEAM_CHECK_FRAMES) {
+        return;
+    }
+    b->checked = true;
+    uint32_t resent = b->lap->i_resent - b->resent_base;
+    if (b->lap->baud <= BEAM_SLOW_BAUD || !irlap_lossy_share(resent, sent)) {
+        return;
+    }
+    irlap_lossy_add(b->lap, b->lap->peer);   // later links with it start slower
+    b->restart = true;
+    if (b->ops->restart) {
+        b->ops->restart(b->user, b->lap->baud, resent, sent);
+    }
+    close_with(b, BEAM_LINK_LOST, 0);
+}
+
 void beam_poll(beam *b)
 {
+    check_loss(b);
     if (b->stage == BEAM_DISCOVERING && b->retry) {
+        if ((int32_t)(now(b) - b->retry_at) < 0) {
+            return;
+        }
         if (b->lap->state != IRLAP_NDM) {
             finish(b, BEAM_BUSY, 0);   // a PDA connected to us between tries
         } else {
@@ -306,7 +396,7 @@ void beam_poll(beam *b)
         return;
     }
     if (!irlap_connected(b->lap)) {
-        finish(b, b->result, b->code);
+        closed(b);
         return;
     }
     // Let the Tiny TP and IrLMP disconnects go out before the link closes.
@@ -359,6 +449,8 @@ bool beam_start(beam *b, uint32_t addr, const char *name, const char *type, uint
     b->want_addr = addr;
     b->tries = 0;
     b->cancel = b->retry = b->lap_closing = false;
+    b->checked = b->restart = b->slow = false;
+    b->retry_at = now(b);
     b->result = BEAM_OK;
     b->code = 0;
     memset(&b->dev, 0, sizeof(b->dev));

@@ -47,6 +47,18 @@
 #define FIRST_POLL_MS 20      // lets the secondary finish its speed change
 #define UA_WAIT_MS 1000       // secondary: first frame after our UA, or back to NDM
 #define IDLE_POLL_MS 100      // primary's idle poll gap when the config gives none
+// Primary's early re-poll.
+#define EARLY_MIN_SAMPLES 4   // replies measured before it starts
+#define EARLY_FLOOR_MS 50     // shortest wait after our poll is off the air
+#define EARLY_MULT 3          // wait is this times the slowest recent start
+#define EARLY_MULT_MAX 24     // after collisions
+#define EARLY_CLEAN 16        // clean replies before a doubled wait halves again
+#define EARLY_TRIES 3         // early re-polls in a row, then only the F-timer
+#define EARLY_LATE_SLACK_MS 10
+#define EARLY_COLLIDE_POLLS 3 // polls after an early re-poll a garbled reply is blamed on it
+// Our own frame heard back is echo for this long after it's off the air,
+// plus ten characters' time for the UART's receive timeout.
+#define ECHO_GUARD_MS 5
 
 static const uint32_t baud_tab[6] = {2400, 9600, 19200, 38400, 57600, 115200};
 static const uint16_t max_turn_tab[4] = {500, 250, 100, 50};
@@ -160,8 +172,12 @@ static void send_frame(irlap *l, const uint8_t *hdr, size_t hlen, const uint8_t 
     if (!n) {
         return;
     }
+    uint32_t t = now(l);
     l->ops->send(l->user, l->out, n);
     l->tx_busy_ms = (uint32_t)((n * 10000 + l->baud - 1) / l->baud);
+    l->tx_end_ms = t + l->tx_busy_ms;
+    l->out_len = (uint16_t)n;
+    l->echo_pos = 0;
 }
 
 static void send_u(irlap *l, bool command, uint8_t ctl)
@@ -181,6 +197,120 @@ static void send_rr(irlap *l, bool command)
     send_s(l, command, l->local_busy ? S_RNR : S_RR);
 }
 
+// Same nickname and hints, and there are some to compare.
+static bool same_device(const irlap_device *a, const irlap_device *b)
+{
+    return a->hint_len && a->hint_len == b->hint_len && memcmp(a->hints, b->hints, a->hint_len) == 0
+           && strcmp(a->nickname, b->nickname) == 0;
+}
+
+// The list entry for peer, or -1: its address, or dev's nickname and hints,
+// on an entry added or matched in the last IRLAP_LOSSY_MS. dev may be NULL
+// or have no info.
+static int lossy_find(const irlap *l, uint32_t peer, const irlap_device *dev, uint32_t t,
+                      bool *by_name)
+{
+    if (!peer) {
+        return -1;
+    }
+    for (int i = 0; i < IRLAP_LOSSY_N; i++) {
+        const irlap_lossy_entry *e = &l->lossy[i];
+        if (e->dev.addr == peer && t - e->seen_ms <= IRLAP_LOSSY_MS) {
+            if (by_name) {
+                *by_name = false;
+            }
+            return i;
+        }
+    }
+    for (int i = 0; dev && i < IRLAP_LOSSY_N; i++) {
+        const irlap_lossy_entry *e = &l->lossy[i];
+        if (e->dev.addr && t - e->seen_ms <= IRLAP_LOSSY_MS && same_device(&e->dev, dev)) {
+            if (by_name) {
+                *by_name = true;
+            }
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Adds an entry for peer over the oldest one.
+static void lossy_put(irlap *l, uint32_t peer, const irlap_device *dev, uint32_t t)
+{
+    irlap_lossy_entry *e = &l->lossy[l->lossy_next];
+    memset(e, 0, sizeof(*e));
+    if (dev && dev->hint_len) {
+        e->dev = *dev;
+    }
+    e->dev.addr = peer;
+    e->seen_ms = t;
+    l->lossy_next = (uint8_t)((l->lossy_next + 1) % IRLAP_LOSSY_N);
+}
+
+// Whether a connection with peer is capped by the list. A match refreshes
+// the entry's time, and one by name also adds an entry for peer's address.
+static bool lossy_match(irlap *l, uint32_t peer, const irlap_device *dev)
+{
+    uint32_t t = now(l);
+    bool by_name = false;
+    int i = lossy_find(l, peer, dev, t, &by_name);
+    if (i < 0) {
+        return false;
+    }
+    irlap_lossy_entry *e = &l->lossy[i];
+    e->seen_ms = t;
+    if (by_name) {
+        irlap_device d = *dev;   // dev may not outlast the entry replaced
+        d.addr = peer;
+        lossy_put(l, peer, &d, t);
+        if (l->ops->lossy_name_match) {
+            l->ops->lossy_name_match(l->user, peer, &d);
+        }
+    } else if (dev && dev->hint_len) {
+        e->dev = *dev;   // an entry added without info gets it
+        e->dev.addr = peer;
+    }
+    return true;
+}
+
+static void lossy_add(irlap *l, uint32_t peer, const irlap_device *dev, uint32_t baud,
+                      uint32_t resent, uint32_t sent)
+{
+    uint32_t t = now(l);
+    if (!peer) {
+        return;
+    }
+    int i = lossy_find(l, peer, NULL, t, NULL);
+    if (i >= 0) {
+        l->lossy[i].seen_ms = t;
+        return;
+    }
+    lossy_put(l, peer, dev, t);
+    if (l->ops->lossy) {
+        l->ops->lossy(l->user, peer, baud, resent, sent);
+    }
+}
+
+bool irlap_lossy_share(uint32_t resent, uint32_t sent)
+{
+    return (uint64_t)resent * 100 > (uint64_t)sent * IRLAP_LOSSY_PCT;
+}
+
+// Counts the whole link, either role: the peer goes on the list the first
+// time the share is over the threshold.
+static void check_lossy(irlap *l)
+{
+    if (l->link_lossy || l->baud <= IRLAP_LOSSY_BAUD) {
+        return;
+    }
+    uint32_t sent = l->i_sent - l->link_i_base;
+    uint32_t resent = l->i_resent - l->link_resent_base;
+    if (sent >= IRLAP_LOSSY_FRAMES && irlap_lossy_share(resent, sent)) {
+        l->link_lossy = true;
+        lossy_add(l, l->peer, &l->peer_dev, l->baud, resent, sent);
+    }
+}
+
 // Sends the txq head, again if the peer asked for it, with P/F set.
 static void send_i(irlap *l, bool command)
 {
@@ -188,12 +318,22 @@ static void send_i(irlap *l, bool command)
     uint8_t ns;
     if (l->unacked) {
         ns = (uint8_t)((l->vs - 1) & 7);
+        if (l->resend_doubt) {
+            l->i_resent_dup++;
+            l->cycle_suspect = true;   // its own late answer may come next cycle
+        } else if (l->resend_busy) {
+            l->i_resent_dup++;
+        } else {
+            l->i_resent++;
+        }
     } else {
         ns = l->vs;
         l->vs = (uint8_t)((l->vs + 1) & 7);
         l->unacked = true;
     }
-    l->retransmit = false;
+    l->retransmit = l->resend_doubt = l->resend_busy = false;
+    l->i_sent++;
+    check_lossy(l);
     uint8_t h[2] = {(uint8_t)(l->caddr << 1 | (command ? 1 : 0)), (uint8_t)(l->vr << 5 | PF | ns << 1)};
     send_frame(l, h, 2, e->data, e->len);
 }
@@ -317,6 +457,27 @@ static uint8_t our_baud_mask(const irlap *l)
     return (uint8_t)((l->cfg.baud_mask & IRLAP_BAUD_SIR_ALL) | IRLAP_BAUD_9600);
 }
 
+// our_baud_mask for a link with peer: IRLAP_LOSSY_BAUD at most if it's listed.
+// dev is its discovery info, if any.
+static uint8_t peer_baud_mask(irlap *l, uint32_t peer, const irlap_device *dev)
+{
+    uint8_t m = our_baud_mask(l);
+    if (lossy_match(l, peer, dev)) {
+        for (int b = 5; b >= 0 && baud_tab[b] > IRLAP_LOSSY_BAUD; b--) {
+            m &= (uint8_t)~(1u << b);
+        }
+    }
+    return m;
+}
+
+// Starts this link's counts for the lossy list.
+static void link_counts_start(irlap *l)
+{
+    l->link_i_base = l->i_sent;
+    l->link_resent_base = l->i_resent;
+    l->link_lossy = irlap_lossy_has(l, l->peer);
+}
+
 static uint8_t our_disc_mask(const irlap *l)
 {
     int top = 0;
@@ -368,12 +529,19 @@ static void reset_link(irlap *l)
 {
     l->vs = l->vr = 0;
     l->unacked = l->retransmit = false;
-    l->remote_busy = l->disc_request = false;
+    l->remote_busy = l->disc_request = l->quick_close = false;
     l->waiting_f = l->got_data = false;
     l->ua_wait = false;
     l->retries = 0;
     l->txq_head = l->txq_count = 0;
     l->timer_on = false;
+    l->rx_seen = l->early_sent = false;
+    l->cycle_early = l->cycle_suspect = l->last_suspect = l->resend_doubt = false;
+    l->resend_busy = false;
+    l->early_recent = 0;
+    l->lat_n = l->lat_pos = 0;
+    l->early_mult = EARLY_MULT;
+    l->early_clean = 0;
 }
 
 static void go_ndm(irlap *l, bool notify, irlap_reason why)
@@ -441,6 +609,7 @@ void irlap_init(irlap *l, const irlap_config *cfg, const irlap_ops *ops, void *u
     sir_decoder_init(&l->dec);
     l->last_rx_ms = t;
     l->state = IRLAP_NDM;
+    l->early_mult = EARLY_MULT;
 }
 
 // --- Secondary: answering discovery and SNRM ---
@@ -471,6 +640,9 @@ static void xid_as_secondary(irlap *l, const irlap_xid *x)
     uint32_t t = now(l);
     if (x->slot == 0xff) {
         l->disc_active = false;
+        if (x->has_info) {
+            l->disc_info = x->info;
+        }
         if (x->has_info && l->ops->discovery_indication) {
             l->ops->discovery_indication(l->user, &x->info);
         }
@@ -520,11 +692,16 @@ static void snrm_as_secondary(irlap *l, const uint8_t *f, size_t n)
     }
     l->caddr = ca;
     l->peer = src;
+    if (l->disc_info.addr == src) {
+        l->peer_dev = l->disc_info;
+    } else {
+        memset(&l->peer_dev, 0, sizeof(l->peer_dev));
+    }
     if (l->ops->connect_indication && !l->ops->connect_indication(l->user, src)) {
         send_u(l, false, U_DM | PF);
         return;
     }
-    uint8_t bmask = peer.baud & our_baud_mask(l);
+    uint8_t bmask = peer.baud & peer_baud_mask(l, src, &l->peer_dev);
     if (!bmask) {
         bmask = IRLAP_BAUD_9600;
     }
@@ -535,6 +712,7 @@ static void snrm_as_secondary(irlap *l, const uint8_t *f, size_t n)
     reset_link(l);
     l->disc_active = false;
     apply_qos(l, &peer, bmask, dmask);
+    link_counts_start(l);
 
     uint8_t ua[2 + 8 + 24];
     ua[0] = (uint8_t)(ca << 1);
@@ -559,19 +737,28 @@ static void snrm_as_secondary(irlap *l, const uint8_t *f, size_t n)
 // --- Both roles: sequence numbers ---
 
 // Checks a received Nr against what we have sent. Returns false if it makes
-// no sense for window 1.
-static bool take_nr(irlap *l, uint8_t nr)
+// no sense for window 1. rnr: it came in an RNR.
+static bool take_nr(irlap *l, uint8_t nr, bool rnr)
 {
     if (l->unacked) {
         if (nr == l->vs) {
             l->unacked = false;
-            l->retransmit = false;
+            l->retransmit = l->resend_busy = false;
             l->txq_head = (uint8_t)((l->txq_head + 1) % IRLAP_TXQ_DEPTH);
             l->txq_count--;
             return true;
         }
         if (nr == ((l->vs - 1) & 7)) {
+            // Primary: a slow peer that heard both a poll and our early
+            // re-poll answers twice, and the second answer comes in the next
+            // cycle; the resend it asks for then gets answered twice too.
+            // So a resend asked for after such a cycle, with no early re-poll
+            // in this one, may be of a frame that arrived.
             l->retransmit = true;
+            // A busy peer may drop our frame and say so with RNR. That's flow
+            // control, so the resend isn't counted, even if an RR asks again.
+            l->resend_busy |= rnr;
+            l->resend_doubt = l->state == IRLAP_NRM_P && !l->cycle_early && l->last_suspect;
             return true;
         }
         return false;
@@ -612,14 +799,14 @@ static void frame_as_secondary(irlap *l, const uint8_t *f, size_t n)
     l->ua_wait = false;
     l->timer_on = false;
     if ((c & 1) == 0) {
-        if (!take_nr(l, c >> 5)) {
+        if (!take_nr(l, c >> 5, false)) {
             l->disc_request = true;
             l->close_reason = IRLAP_REASON_PROTOCOL;
         } else {
             take_i(l, f, n);
         }
     } else if ((c & 3) == 1) {
-        if (!take_nr(l, c >> 5)) {
+        if (!take_nr(l, c >> 5, (c & 0x0f) == S_RNR)) {
             l->disc_request = true;
             l->close_reason = IRLAP_REASON_PROTOCOL;
         }
@@ -635,10 +822,12 @@ static void frame_as_secondary(irlap *l, const uint8_t *f, size_t n)
         if (u == U_SNRM) {
             // A reset on our connection address: start the sequence numbers
             // over at the same speed and drop what was queued.
-            bool dr = l->disc_request;
+            // A close asked for still happens, as quickly as before.
+            bool dr = l->disc_request, quick = l->quick_close;
             irlap_reason why = l->close_reason;
             reset_link(l);
             l->disc_request = dr;
+            l->quick_close = quick;
             l->close_reason = why;
             send_u(l, false, U_UA | PF);
             if (l->ops->reset_indication) {
@@ -656,12 +845,114 @@ static void frame_as_secondary(irlap *l, const uint8_t *f, size_t n)
 
 // --- Primary ---
 
+uint32_t irlap_early_wait(const irlap *l)
+{
+    if (l->state != IRLAP_NRM_P || l->lat_n < EARLY_MIN_SAMPLES) {
+        return 0;
+    }
+    uint32_t mx = 0;
+    for (int i = 0; i < l->lat_n; i++) {
+        if (l->lat[i] > mx) {
+            mx = l->lat[i];
+        }
+    }
+    uint32_t w = mx * l->early_mult;
+    return w < EARLY_FLOOR_MS ? EARLY_FLOOR_MS : w;
+}
+
+static void add_latency(irlap *l, uint32_t ms)
+{
+    l->lat[l->lat_pos] = (uint16_t)(ms > 0xffff ? 0xffff : ms);
+    l->lat_pos = (uint8_t)((l->lat_pos + 1) % IRLAP_LAT_N);
+    if (l->lat_n < IRLAP_LAT_N) {
+        l->lat_n++;
+    }
+}
+
+// A reply that met our early re-poll on the air, or came after it: wait
+// longer before the next one.
+static void early_collision(irlap *l)
+{
+    l->early_backoffs++;
+    l->early_clean = 0;
+    l->early_recent = 0;   // one per re-poll
+    if (l->early_mult < EARLY_MULT_MAX) {
+        l->early_mult = (uint8_t)(l->early_mult * 2);
+    }
+}
+
+// Starts a round: the poll just sent, early says it's an early re-poll.
+static void mark_poll(irlap *l, bool early)
+{
+    if (early && !l->early_sent) {
+        l->orig_end_ms = l->poll_end_ms;
+    }
+    l->early_sent = early;
+    l->poll_end_ms = l->tx_end_ms;
+    l->rx_seen = false;
+    if (early) {
+        l->early_recent = EARLY_COLLIDE_POLLS;
+    } else if (l->early_recent) {
+        l->early_recent--;
+    }
+}
+
+// The first byte since our poll: how long the peer took to start.
+static void reply_started(irlap *l, uint32_t t)
+{
+    l->rx_seen = true;
+    int32_t lat = (int32_t)(t - l->poll_end_ms);
+    if (lat < 0) {
+        // Heard while we were still sending.
+        if (l->early_recent) {
+            early_collision(l);
+        }
+        return;
+    }
+    uint32_t mx = 0;
+    for (int i = 0; i < l->lat_n; i++) {
+        if (l->lat[i] > mx) {
+            mx = l->lat[i];
+        }
+    }
+    if (l->early_sent && (uint32_t)lat > 2 * mx + EARLY_LATE_SLACK_MS) {
+        // Far slower than usual after an early re-poll: most likely the
+        // late reply to the poll before it, so measure from that one.
+        early_collision(l);
+        add_latency(l, t - l->orig_end_ms);
+    } else {
+        add_latency(l, (uint32_t)lat);
+    }
+}
+
+// Primary: whether to poll again now, before the F-timer, as nothing at all
+// has come since our poll.
+static bool early_due(irlap *l, uint32_t t)
+{
+    if (l->rx_seen || sir_decoder_busy(&l->dec) || l->retries >= EARLY_TRIES) {
+        return false;
+    }
+    uint32_t w = irlap_early_wait(l);
+    if (!w) {
+        return false;
+    }
+    uint32_t at = l->poll_end_ms + w;
+    return reached(t, at) && !reached(at, l->deadline);
+}
+
 static void primary_send_poll(irlap *l)
 {
+    l->last_suspect = l->cycle_suspect;
+    l->cycle_early = l->cycle_suspect = false;
     if (l->disc_request) {
         send_u(l, true, U_DISC | PF);
         l->state = IRLAP_PCLOSE;
         l->retries = 0;
+        if (l->quick_close) {
+            l->waiting_f = true;
+            set_timer(l, IRLAP_QUICK_DISC_MS);
+            return;
+        }
     } else if (can_send_i(l)) {
         send_i(l, true);
     } else {
@@ -669,6 +960,7 @@ static void primary_send_poll(irlap *l)
     }
     l->waiting_f = true;
     l->got_data = false;
+    mark_poll(l, false);
     set_timer(l, l->cfg.max_turn_ms + 100);
 }
 
@@ -695,15 +987,17 @@ static void frame_as_primary(irlap *l, const uint8_t *f, size_t n)
         }
         return;
     }
-    if ((c & 1) == 0) {
-        if (!take_nr(l, c >> 5)) {
+    if (l->quick_close && (c & (uint8_t)~PF) != U_DM) {
+        // Closing at once: the answer only hands us the line for the DISC.
+    } else if ((c & 1) == 0) {
+        if (!take_nr(l, c >> 5, false)) {
             l->disc_request = true;
             l->close_reason = IRLAP_REASON_PROTOCOL;
         } else if (take_i(l, f, n)) {
             l->got_data = true;
         }
     } else if ((c & 3) == 1) {
-        if (!take_nr(l, c >> 5)) {
+        if (!take_nr(l, c >> 5, (c & 0x0f) == S_RNR)) {
             l->disc_request = true;
             l->close_reason = IRLAP_REASON_PROTOCOL;
         }
@@ -728,6 +1022,10 @@ static void frame_as_primary(irlap *l, const uint8_t *f, size_t n)
         l->waiting_f = false;
         l->retries = 0;
         l->timer_on = false;
+        if (++l->early_clean >= EARLY_CLEAN && l->early_mult > EARLY_MULT) {
+            l->early_mult = (uint8_t)(l->early_mult / 2);
+            l->early_clean = 0;
+        }
         primary_turn(l);
     }
 }
@@ -740,7 +1038,7 @@ static void send_snrm(irlap *l)
     wr32(f + 2, l->addr);
     wr32(f + 6, l->peer);
     f[10] = (uint8_t)(l->caddr << 1);
-    size_t n = 11 + put_params(l, f + 11, our_baud_mask(l), our_disc_mask(l));
+    size_t n = 11 + put_params(l, f + 11, l->setup_mask, our_disc_mask(l));
     send_frame(l, f, n, NULL, 0);
     set_timer(l, l->cfg.max_turn_ms + 100);
 }
@@ -752,7 +1050,7 @@ static void ua_as_primary(irlap *l, const uint8_t *f, size_t n)
     }
     params peer;
     parse_params(f + 10, n - 10, &peer);
-    uint8_t bmask = peer.baud & our_baud_mask(l);
+    uint8_t bmask = peer.baud & l->setup_mask;
     uint8_t dmask = peer.disconnect & our_disc_mask(l);
     if (!bmask) {
         bmask = IRLAP_BAUD_9600;
@@ -762,6 +1060,7 @@ static void ua_as_primary(irlap *l, const uint8_t *f, size_t n)
     }
     reset_link(l);
     apply_qos(l, &peer, bmask, dmask);
+    link_counts_start(l);
     l->state = IRLAP_NRM_P;
     l->last_frame_ms = now(l);
     set_baud(l, l->qos.baud);
@@ -784,6 +1083,25 @@ static void add_device(irlap *l, const irlap_xid *x)
         l->devs[l->ndevs].addr = x->src;
         l->ndevs++;
     }
+}
+
+// Primary: whether a reply of n bytes (address to data, as decoded) can't
+// be the answer to our last poll, as it began before that poll was off the
+// air plus our minimum turnaround. A slow peer that heard an early re-poll
+// as well answers twice, and the second answer comes this way. Its start is
+// taken from when its last byte came less its shortest air time, which is
+// never earlier than it really began.
+static bool stale_reply(const irlap *l, size_t n)
+{
+    if (!l->waiting_f) {
+        return true;
+    }
+    uint32_t air = (uint32_t)((n + 4) * 10000 / (l->baud ? l->baud : 9600));
+    uint32_t start = l->last_rx_ms - air;
+    int m = lowest_bit(l->min_turn_bit);
+    uint32_t turn = m < 0 ? 0 : min_turn_tab[m] / 1000;
+    // 1 ms for rounding in our own times.
+    return (int32_t)(start + 1 - (l->poll_end_ms + turn)) < 0;
 }
 
 static void handle_frame(irlap *l, const uint8_t *f, size_t n)
@@ -837,6 +1155,13 @@ static void handle_frame(irlap *l, const uint8_t *f, size_t n)
     case IRLAP_NRM_P:
     case IRLAP_PCLOSE:
         if (!cmd && ca == l->caddr) {
+            if (l->state == IRLAP_NRM_P && stale_reply(l, n)) {
+                // Meant for an earlier poll: keep waiting for the real one.
+                l->stale_replies++;
+                l->last_frame_ms = now(l);
+                l->rx_seen = false;
+                return;
+            }
             frame_as_primary(l, f, n);
         }
         break;
@@ -853,12 +1178,42 @@ static void handle_frame(irlap *l, const uint8_t *f, size_t n)
     }
 }
 
+// How many of buf's first bytes are our own last frame heard back: bytes
+// that follow it in order (leading XBOFs may be missed) while it's on the
+// air or within the guard after. The first other byte ends the echo.
+static size_t echo_len(irlap *l, const uint8_t *buf, size_t n, uint32_t t)
+{
+    uint32_t guard = ECHO_GUARD_MS + 100000 / (l->baud ? l->baud : 9600);
+    if (l->echo_pos >= l->out_len || reached(t, l->tx_end_ms + guard)) {
+        return 0;
+    }
+    size_t i = 0;
+    while (i < n && l->echo_pos < l->out_len) {
+        while (l->out[l->echo_pos] == SIR_XBOF && buf[i] != SIR_XBOF
+               && l->echo_pos + 1 < l->out_len) {
+            l->echo_pos++;
+        }
+        if (buf[i] != l->out[l->echo_pos]) {
+            l->echo_pos = l->out_len;
+            break;
+        }
+        l->echo_pos++;
+        i++;
+    }
+    return i;
+}
+
 void irlap_rx(irlap *l, const uint8_t *buf, size_t n)
 {
     if (!n) {
         return;
     }
     l->last_rx_ms = now(l);
+    // Our own echo isn't the peer starting its reply.
+    if (echo_len(l, buf, n, l->last_rx_ms) < n && l->state == IRLAP_NRM_P && l->waiting_f
+        && !l->rx_seen) {
+        reply_started(l, l->last_rx_ms);
+    }
     for (size_t i = 0; i < n; i++) {
         size_t fl = sir_decode_byte(&l->dec, buf[i]);
         if (fl) {
@@ -949,11 +1304,28 @@ void irlap_poll(irlap *l)
         if (t - l->last_frame_ms >= l->qos.disconnect_ms) {
             go_ndm(l, true, IRLAP_REASON_TIMEOUT);
         } else if (l->waiting_f) {
-            if (fired) {
+            if (l->quick_close && (fired || early_due(l, t))) {
+                primary_send_poll(l);   // DISC instead of polling again
+            } else if (fired) {
                 // No answer to our poll: poll again, the reply's Nr says
-                // whether our frame got there.
+                // whether our frame got there. Bytes but no frame soon
+                // after an early re-poll means the two met on the air.
+                l->f_expiries++;
+                if (l->rx_seen && l->early_recent) {
+                    early_collision(l);
+                }
                 l->retries++;
                 send_rr(l, true);
+                mark_poll(l, false);
+                set_timer(l, l->cfg.max_turn_ms + 100);
+            } else if (early_due(l, t)) {
+                // Nothing at all since our poll, long after the peer
+                // usually starts: it most likely lost our frame.
+                l->early_repolls++;
+                l->cycle_early = l->cycle_suspect = true;
+                l->retries++;
+                send_rr(l, true);
+                mark_poll(l, true);
                 set_timer(l, l->cfg.max_turn_ms + 100);
             }
         } else if (fired || l->disc_request || can_send_i(l)) {
@@ -962,17 +1334,20 @@ void irlap_poll(irlap *l)
         break;
     case IRLAP_PCLOSE:
         if (fired) {
-            if (++l->retries >= DISC_RETRIES || t - l->last_frame_ms >= l->qos.disconnect_ms) {
+            uint8_t tries = l->quick_close ? IRLAP_QUICK_DISC_TRIES : DISC_RETRIES;
+            if (++l->retries >= tries || t - l->last_frame_ms >= l->qos.disconnect_ms) {
                 go_ndm(l, true, l->close_reason);
             } else {
                 send_u(l, true, U_DISC | PF);
-                set_timer(l, l->cfg.max_turn_ms + 100);
+                set_timer(l, l->quick_close ? IRLAP_QUICK_DISC_MS : l->cfg.max_turn_ms + 100u);
             }
         }
         break;
     case IRLAP_NRM_S:
         if (fired && l->ua_wait) {
             go_ndm(l, true, IRLAP_REASON_FAILED);
+        } else if (l->quick_close && l->disc_request && reached(t, l->quick_end_ms)) {
+            go_ndm(l, true, l->close_reason);
         } else if (t - l->last_frame_ms >= l->qos.disconnect_ms) {
             go_ndm(l, true, IRLAP_REASON_TIMEOUT);
         }
@@ -996,11 +1371,25 @@ void irlap_discovery_request(irlap *l)
 
 bool irlap_connect_request(irlap *l, uint32_t peer)
 {
+    return irlap_connect_request_max(l, peer, IRLAP_BAUD_SIR_ALL);
+}
+
+bool irlap_connect_request_max(irlap *l, uint32_t peer, uint8_t baud_mask)
+{
     if (l->state != IRLAP_NDM || peer == 0 || peer == BCAST_ADDR) {
         return false;
     }
     reset_link(l);
     l->peer = peer;
+    memset(&l->peer_dev, 0, sizeof(l->peer_dev));
+    for (int i = 0; i < l->ndevs; i++) {
+        if (l->devs[i].addr == peer) {
+            l->peer_dev = l->devs[i];
+        }
+    }
+    // Fixed for this connection: irspeed or the lossy list may change before
+    // the UA comes.
+    l->setup_mask = (uint8_t)((peer_baud_mask(l, peer, &l->peer_dev) & baud_mask) | IRLAP_BAUD_9600);
     do {
         l->caddr = (uint8_t)(rnd(l) & 0x7f);
     } while (l->caddr == 0 || l->caddr == BCAST_CADDR);
@@ -1008,6 +1397,19 @@ bool irlap_connect_request(irlap *l, uint32_t peer)
     l->state_start_ms = now(l);
     send_snrm(l);
     return true;
+}
+
+void irlap_lossy_add(irlap *l, uint32_t peer)
+{
+    if (peer == l->peer && irlap_connected(l)) {
+        l->link_lossy = true;
+    }
+    lossy_add(l, peer, peer == l->peer ? &l->peer_dev : NULL, 0, 0, 0);
+}
+
+bool irlap_lossy_has(const irlap *l, uint32_t peer)
+{
+    return lossy_find(l, peer, NULL, l->ops->now_ms(l->user), NULL) >= 0;
 }
 
 bool irlap_connected(const irlap *l)
@@ -1067,6 +1469,32 @@ void irlap_disconnect_request(irlap *l)
         break;
     default:
         break;
+    }
+}
+
+void irlap_disconnect_now(irlap *l)
+{
+    if (l->state == IRLAP_NRM_S) {
+        // RD goes with the next answer, ahead of anything queued.
+        irlap_disconnect_request(l);
+        if (!l->quick_close) {
+            l->quick_close = true;
+            l->quick_end_ms = now(l) + IRLAP_QUICK_DISC_TRIES * IRLAP_QUICK_DISC_MS;
+        }
+        return;
+    }
+    if (l->state != IRLAP_NRM_P) {
+        irlap_disconnect_request(l);
+        return;
+    }
+    l->txq_head = l->txq_count = 0;
+    l->unacked = l->retransmit = false;
+    if (!l->disc_request) {
+        l->close_reason = IRLAP_REASON_USER;
+    }
+    l->disc_request = l->quick_close = true;
+    if (!l->waiting_f) {
+        primary_send_poll(l);
     }
 }
 

@@ -36,6 +36,7 @@ typedef struct {
     uint8_t beam_stage;                  // beam_stage
     char beam_name[UIS_NAME_MAX];
     uint32_t beam_done, beam_total;
+    bool beam_slower;                    // starting over at a lower speed, until connected again
     uint32_t beam_done_id;               // the last send with an id that ended
     bool beam_ok;                        // ...how it went
     char beam_result[UIS_TEXT_MAX];      // ..."Sent" or why it failed
@@ -60,6 +61,7 @@ typedef struct {
     // The last thing that happened, e.g. "Got memo.txt".
     char last[UIS_TEXT_MAX];
     uint32_t last_seq;
+    bool last_hold;                      // keep it up longer, over later events
 
     // Counts files saved to the inbox.
     uint32_t recv_seq;
@@ -89,6 +91,8 @@ void uis_link_down(void);
 void uis_beam_start(uint32_t id, const char *name, uint32_t total);
 void uis_beam_stage(uint8_t stage);
 void uis_beam_progress(uint32_t done, uint32_t total);
+// The send starts over at a lower speed: progress back to 0.
+void uis_beam_restart(void);
 // Ends a send: result is "Sent" or why it failed, for the screen.
 void uis_beam_done(bool ok, const char *result);
 // A send that never started, with another possibly under way. Only the
@@ -118,5 +122,8 @@ void uis_received(const char *name);
 
 // Any task.
 void uis_event(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+// The same, for a note that has to be read: it stays up longer and later
+// events don't replace it.
+void uis_event_hold(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 #endif

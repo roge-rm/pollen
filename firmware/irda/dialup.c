@@ -355,6 +355,7 @@ static void port_opened(void *user)
     d->match_len = 0;
     d->fresh = true;
     d->route_len = 0;
+    d->lossy_drop = false;
     modem_set_power(&d->mdm, true, now_ms(d));
     event(d, DIALUP_EV_OPEN, d->comm.mode, NULL);
 }
@@ -526,8 +527,23 @@ bool dialup_init(dialup *d, irlmp *lmp, ias_server *ias, uint8_t cooked_lsap, ui
     return ircomm_init(&d->comm, lmp, ias, cooked_lsap, raw_lsap, &port_ops, d);
 }
 
+// An incoming link with IrCOMM open that isn't a sync's, nor one a sync claim
+// may still take.
+static bool lossy_can_drop(const dialup *d)
+{
+    return d->comm.lmp->lap->state == IRLAP_NRM_S && d->comm.mode != IRCOMM_CLOSED
+           && d->phase != DIALUP_SYNC && !(d->fresh && d->sync_claim != DIALUP_SYNC_NONE);
+}
+
 void dialup_poll(dialup *d)
 {
+    if (d->lossy_drop) {
+        d->lossy_drop = false;
+        if (lossy_can_drop(d)) {   // a sync may have taken it since
+            irlap_disconnect_now(d->comm.lmp->lap);
+            event(d, DIALUP_EV_LOSSY_DROP, (int)d->lossy_sent, NULL);
+        }
+    }
     bool full = d->phase == DIALUP_DATA && d->ops->data_full && d->ops->data_full(d->user);
     if (d->phase == DIALUP_SYNC) {
         full = d->ops->sync_full && d->ops->sync_full(d->user);
@@ -628,6 +644,16 @@ void dialup_sync_lines(dialup *d, bool dtr, bool rts, uint32_t rate)
 void dialup_lap_down(dialup *d, bool by_peer)
 {
     d->lap_by_peer = by_peer;
+}
+
+bool dialup_link_lossy(dialup *d, uint32_t sent)
+{
+    if (sent > DIALUP_LOSSY_EARLY_FRAMES || !lossy_can_drop(d)) {
+        return false;
+    }
+    d->lossy_drop = true;
+    d->lossy_sent = sent;
+    return true;
 }
 
 bool dialup_syncing(const dialup *d)

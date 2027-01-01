@@ -17,6 +17,7 @@ The console is on the board's CH343 USB port at 115200 baud. Lines end in Enter.
 | `format yes` | Formats Pollen's storage | [USB drive](device.md#usb-drive) |
 | `usb` | Shows the USB port's state, or the flash drive's in Drive mode | |
 | `usbmode computer` or `drive` | Sets the USB mode, from the next restart | [Flash drives](device.md#flash-drives) |
+| `irspeed [9600\|19200\|38400\|57600\|115200]` | Shows or sets the fastest IR speed Pollen offers, from the next connection, and lists the PDAs capped at 57600 for losing data, with their names. A PDA that loses data at 115200 may do better slower | [Beaming](device.md#beaming) |
 | `irhost` | Shows the IR host link: whether its USB serial port is open, the session, who has the IR, message counts, the sync link with its byte counts and the link on Wi-Fi | [IR host protocol](ir-host.md) |
 | `irhost wifi on` or `off` | Turns the IR host link on Wi-Fi on or off. The first time on, Pollen makes its certificate and IR key | [Connecting](ir-host.md#connecting) |
 | `irhost key` | Shows the IR key and the certificate's SHA-256 fingerprint | |

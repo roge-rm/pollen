@@ -41,6 +41,7 @@
 #include "usbfiles.h"
 #include "hostlink.h"
 #include "irtcp.h"
+#include "control.h"
 
 static const char *TAG = "web";
 
@@ -556,6 +557,9 @@ static esp_err_t status_page(httpd_req_t *req, const char *msg)
     } else {
         pf("idle");
     }
+    if (control_ir_speed() < 115200) {
+        pf("<br>speed capped at %lu bps", (unsigned long)control_ir_speed());
+    }
     hostlink_owner_t ho = hostlink_owner();
     if (ho.holder) {
         pf("<br>a computer has it, %s%s", irh_mode_name(ho.mode), us.syncing ? ", syncing" : "");
@@ -567,6 +571,9 @@ static esp_err_t status_page(httpd_req_t *req, const char *msg)
         pf("<br>sending ");
         pe(us.beam_name);
         pf(" %lu/%lu KB", (unsigned long)(us.beam_done / 1024), (unsigned long)(us.beam_total / 1024));
+        if (us.beam_slower) {
+            pf(", trying again slower");
+        }
     }
     if (us.receiving) {
         pf("<br>getting ");

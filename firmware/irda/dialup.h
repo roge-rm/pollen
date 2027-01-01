@@ -45,6 +45,9 @@
 // A part match for a sync claim's first bytes is given to the modem after
 // this long with nothing more. PDAs send the whole start in one SDU.
 #define DIALUP_ROUTE_MS 250
+// A dial-up link listed as lossy by this many I frames sent is hung up at
+// once (dialup_link_lossy), so the PDA dials again at the slower speed.
+#define DIALUP_LOSSY_EARLY_FRAMES 60
 
 // Which new connections go to the sync hooks.
 typedef enum dialup_sync {
@@ -67,6 +70,7 @@ typedef enum dialup_event {
     DIALUP_EV_DATA,      // a data call starts
     DIALUP_EV_SYNC,      // a sync connection starts; code is the dialup_sync
     DIALUP_EV_SYNC_END,  // ...ends; code is the DIALUP_SYNC_* reason
+    DIALUP_EV_LOSSY_DROP, // the link is hung up as lossy; code is the I frames sent
 } dialup_event;
 
 // now_ms and ppp_rx are required.
@@ -161,6 +165,9 @@ typedef struct dialup {
     bool releasing;
     // The computer's DTR and RTS, shown to the PDA as DSR and CD, and CTS.
     bool host_dtr, host_rts;
+    // dialup_link_lossy asked for the link to be dropped, with its I frames.
+    bool lossy_drop;
+    uint32_t lossy_sent;
     char typed[65];
     size_t typed_len;
     uint8_t out[DIALUP_OUT_BUF];
@@ -199,5 +206,12 @@ void dialup_sync_lines(dialup *d, bool dtr, bool rts, uint32_t rate);
 void dialup_lap_down(dialup *d, bool by_peer);
 // A sync connection is up.
 bool dialup_syncing(const dialup *d);
+// irlap put this link's peer on the lossy list after sent I frames. If
+// Pollen answered the link (secondary), IrCOMM is open for the modem or
+// direct PPP (not a sync connection, nor one a sync claim may still take)
+// and sent is at most DIALUP_LOSSY_EARLY_FRAMES, the next dialup_poll drops
+// the link with irlap_disconnect_now and returns true here. Safe to call
+// from irlap's lossy callback.
+bool dialup_link_lossy(dialup *d, uint32_t sent);
 
 #endif
